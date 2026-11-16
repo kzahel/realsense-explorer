@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>RealSense explorer</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root { --bg:#111418; --panel:#1a1f26; --line:#2a313b; --text:#d8dee6; --dim:#8a96a6; --acc:#4fa3ff; --warn:#e0a040; --err:#ff6a6a; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:13px/1.4 -apple-system, system-ui, sans-serif; }
+  header { display:flex; gap:16px; align-items:center; padding:8px 14px; border-bottom:1px solid var(--line); flex-wrap:wrap; }
+  header h1 { font-size:15px; margin:0; }
+  header .info { color:var(--dim); font-size:12px; }
+  header .info b { color:var(--text); font-weight:500; }
+  #status { padding:2px 8px; border-radius:10px; background:#333; font-size:12px; }
+  #status.streaming { background:#1e4d2b; } #status.error { background:#5a1f1f; }
+  #banner { display:none; padding:8px 14px; background:#3a2020; color:#ffd0d0; border-bottom:1px solid var(--line); }
+  #banner.warn { background:#3a3020; color:#ffe6b0; }
+  main { display:grid; grid-template-columns: 1fr 380px; height: calc(100vh - 42px); }
+  #left { overflow:auto; padding:10px; }
+  #right { overflow:auto; border-left:1px solid var(--line); padding:8px 10px 40px; }
+  .grid { display:grid; grid-template-columns: 1fr 1fr; gap:10px; }
+  .tile { background:var(--panel); border:1px solid var(--line); border-radius:6px; overflow:hidden; }
+  .tile .hd { display:flex; justify-content:space-between; align-items:center; padding:5px 8px; gap:8px; }
+  .tile .hd .t { font-weight:600; }
+  .tile .hd .s { color:var(--dim); font-size:11px; font-variant-numeric: tabular-nums; }
+  .tile .body { position:relative; background:#000; aspect-ratio: 16/9.6; }
+  .tile canvas.view { width:100%; height:100%; object-fit:contain; display:block; }
+  .tile .ft { padding:4px 8px; color:var(--dim); font-size:11px; min-height:20px; font-variant-numeric: tabular-nums; }
+  .tile .off { position:absolute; inset:0; display:flex; align-items:center; justify-content:center; color:var(--dim); }
+  .overlay { position:absolute; inset:0; pointer-events:none; }
+  .readout { position:absolute; left:8px; top:8px; background:rgba(0,0,0,.7); padding:3px 7px; border-radius:4px; font-variant-numeric: tabular-nums; pointer-events:none; }
+  .note { color:var(--dim); font-size:12px; margin:4px 0 8px; }
+  #pcwrap { margin-top:10px; }
+  #pc { width:100%; height:520px; display:block; background:#05070a; cursor:grab; }
+  section.panel { border:1px solid var(--line); border-radius:6px; margin:8px 0; background:var(--panel); }
+  section.panel > h2 { margin:0; font-size:13px; padding:7px 9px; cursor:pointer; display:flex; justify-content:space-between; }
+  section.panel > h2::after { content:'▾'; color:var(--dim); }
+  section.panel.closed > h2::after { content:'▸'; }
+  section.panel.closed > .c { display:none; }
+  section.panel > .c { padding:2px 9px 9px; }
+  .kv { display:grid; grid-template-columns: auto 1fr; gap:2px 10px; font-variant-numeric: tabular-nums; }
+  .kv .k { color:var(--dim); }
+  .big { font-size:26px; font-weight:600; font-variant-numeric: tabular-nums; }
+  .opt { padding:5px 0; border-top:1px solid #222831; }
+  .opt:first-child { border-top:none; }
+  .opt .row { display:flex; align-items:center; gap:8px; }
+  .opt .name { flex:1; }
+  .opt .val { min-width:64px; text-align:right; font-variant-numeric: tabular-nums; color:var(--acc); }
+  .opt .desc { color:var(--dim); font-size:11px; }
+  .opt .hint { color:#b8c4d4; font-size:11px; margin-top:2px; }
+  .opt input[type=range] { width:100%; }
+  .opt.ro .val { color:var(--dim); }
+  .opt .reset { background:none; border:none; color:var(--dim); cursor:pointer; padding:0 2px; }
+  select, button, input[type=number] { background:#0f1318; color:var(--text); border:1px solid var(--line); border-radius:4px; padding:3px 6px; font:inherit; }
+  button { cursor:pointer; } button:hover { border-color:var(--acc); }
+  .filter { border:1px solid var(--line); border-radius:5px; padding:6px 8px; margin:6px 0; }
+  .filter .fh { display:flex; gap:6px; align-items:center; font-weight:600; }
+  .filter.disabled .opts { opacity:.45; }
+  label.chk { display:flex; gap:6px; align-items:center; }
+  .cfg { display:grid; grid-template-columns: 70px 1fr; gap:6px; align-items:center; }
+  canvas.chart { width:100%; height:110px; display:block; }
+  .err { color:var(--err); }
+</style>
+</head>
+<body>
+<header>
+  <h1>RealSense explorer</h1>
+  <span id="status">connecting</span>
+  <span class="info" id="devinfo"></span>
+  <span style="flex:1"></span>
+  <span class="info" id="perf"></span>
+</header>
+<div id="banner"></div>
+<main>
+  <div id="left">
+    <div class="grid" id="tiles"></div>
+    <div class="tile" id="pcwrap">
+      <div class="hd"><span class="t">3D point cloud</span>
+        <span class="s">
+          <label class="chk" style="display:inline-flex"><input type="checkbox" id="pcOn"> live</label>
+          density <select id="pcStep"><option value="2">high</option><option value="3" selected>medium</option><option value="5">low</option></select>
+          point size <input type="range" id="pcSize" min="1" max="6" value="2" style="width:70px;vertical-align:middle">
+          <button id="pcHome">reset view</button>
+        </span>
+      </div>
+      <canvas id="pc"></canvas>
+      <div class="ft" id="pcInfo">Drag to orbit, shift-drag or right-drag to pan, scroll to zoom. Colours come from the RGB camera projected onto the depth points.</div>
+    </div>
+  </div>
+  <div id="right"></div>
+</main>
+<script src="/static/app.js"></script>
+</body>
+</html>
