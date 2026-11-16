@@ -36,6 +36,27 @@ reads `static/` from disk on each request, so UI edits need only a reload.
 - **IMU.** The D435IF's accelerometer and gyro report `No device connected`
   through librealsense on macOS; the rest of the app runs without them.
 
+## Linux
+
+Not yet run end to end. PyPI's `pyrealsense2` has Linux wheels (2.59.2 for
+Python 3.12 on aarch64), so no source build is needed:
+
+```sh
+python3 -m venv .venv && .venv/bin/pip install pyrealsense2 numpy pillow aiohttp
+sudo .venv/bin/python app.py --host 0.0.0.0
+```
+
+The wheel reaches the camera through the kernel's `uvcvideo` driver. Ubuntu's
+cloud-image kernels leave it out, so install `linux-modules-extra-$(uname -r)`
+first or the SDK finds no device. Root or Intel's udev rules are needed for
+access.
+
+QEMU USB passthrough from a macOS host cannot stand in for real Linux hardware.
+An Ubuntu 24.04 guest given the D435IF through `-device usb-host` saw the
+camera and its video nodes, but QEMU 11.1 aborted as soon as streaming started.
+That happened with xHCI, with EHCI, and with `pipeline=off`. UTM's own USB
+sharing does not offer the camera, because macOS's driver holds it.
+
 ## How it works
 
 `app.py` runs one camera thread that starts a librealsense pipeline, applies
