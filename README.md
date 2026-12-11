@@ -10,14 +10,16 @@ against a D435IF.
 ## Run
 
 ```sh
-./setup.sh                        # once: .venv and pyrealsense2 (several minutes)
-./run.sh                          # sudo; open http://127.0.0.1:8770
+./setup.sh                        # once: .venv and pyrealsense2 (PyPI wheel on Linux; source build on macOS)
+./run.sh                          # sudo on macOS; open http://127.0.0.1:8770
 .venv/bin/python app.py --sim     # synthetic frames, no camera or root
 ```
 
-`setup.sh` needs `uv`, CMake and the Xcode command-line tools. `--port` and
-`--host` change the listener. Logs go to `/tmp/realsense-demo.log`. The page
-reads `static/` from disk on each request, so UI edits need only a reload.
+On macOS, `setup.sh` needs `uv`, CMake and the Xcode command-line tools. On
+Linux, it installs PyPI's prebuilt `pyrealsense2` wheel (using `uv` if present,
+otherwise `python3 -m venv`). `--port` and `--host` change the listener. Logs
+go to `/tmp/realsense-demo.log`. The page reads `static/` from disk on each
+request, so UI edits need only a reload.
 
 ## macOS constraints
 
@@ -38,18 +40,21 @@ reads `static/` from disk on each request, so UI edits need only a reload.
 
 ## Linux
 
-Not yet run end to end. PyPI's `pyrealsense2` has Linux wheels (2.59.2 for
-Python 3.12 on aarch64), so no source build is needed:
+Tested end-to-end on Ubuntu x86_64 against a D435 over USB 3.2 (5 Gbps). PyPI's
+`pyrealsense2` publishes Linux wheels (`x86_64` for Python 3.10–3.14 and
+`aarch64` for Python 3.9–3.12), so `./setup.sh` installs without a source build
+and `./run.sh` runs without `sudo`:
 
 ```sh
-python3 -m venv .venv && .venv/bin/pip install pyrealsense2 numpy pillow aiohttp
-sudo .venv/bin/python app.py --host 0.0.0.0
+./setup.sh
+./run.sh --host 0.0.0.0
 ```
 
 The wheel reaches the camera through the kernel's `uvcvideo` driver. Ubuntu's
 cloud-image kernels leave it out, so install `linux-modules-extra-$(uname -r)`
-first or the SDK finds no device. Root or Intel's udev rules are needed for
-access.
+first or the SDK finds no device. Non-root access works when the user has
+read/write access to `/dev/video*` (desktop session ACLs, `video` group, or
+Intel's udev rules); otherwise run under `sudo`.
 
 QEMU USB passthrough from a macOS host cannot stand in for real Linux hardware.
 An Ubuntu 24.04 guest given the D435IF through `-device usb-host` saw the

@@ -1,15 +1,44 @@
-#!/bin/zsh
-# Creates .venv with the explorer's dependencies and pyrealsense2 built from
-# Intel's source. The community pyrealsense2-macosx wheel segfaults opening a
-# D435IF as root, and PyPI's pyrealsense2 has no macOS wheels.
+#!/usr/bin/env bash
+# Creates .venv with the explorer's dependencies.
+# On Linux, installs PyPI's prebuilt pyrealsense2 wheel.
+# On macOS, builds pyrealsense2 from Intel's source (PyPI has no macOS wheels,
+# and the community pyrealsense2-macosx wheel segfaults opening a D435IF as root).
 set -euo pipefail
-cd "${0:A:h}"
+cd "$(dirname "${BASH_SOURCE[0]}")"
 
 LIBREALSENSE_VERSION=2.59.2
-PYTHON_VERSION=3.13
+OS=$(uname -s)
+ARCH=$(uname -m)
+
+if [[ $OS == Linux ]]; then
+  # PyPI publishes Linux wheels for x86_64 (cp310-cp314) and aarch64 (cp39-cp312).
+  if [[ -z ${PYTHON_VERSION:-} ]]; then
+    if [[ $ARCH == aarch64 || $ARCH == arm64 ]]; then
+      PYTHON_VERSION=3.12
+    else
+      PYTHON_VERSION=3.13
+    fi
+  fi
+  if command -v uv >/dev/null 2>&1; then
+    [[ -x .venv/bin/python ]] || uv venv -q -p "$PYTHON_VERSION" .venv
+    uv pip install -q --python .venv/bin/python pyrealsense2 numpy pillow aiohttp
+  else
+    [[ -x .venv/bin/python ]] || python3 -m venv .venv
+    .venv/bin/pip install -q pyrealsense2 numpy pillow aiohttp
+  fi
+  .venv/bin/python -c "import pyrealsense2 as rs; print('pyrealsense2', rs.__version__)"
+  exit 0
+fi
+
+if [[ $OS != Darwin ]]; then
+  echo "Unsupported OS: $OS" >&2
+  exit 1
+fi
+
+PYTHON_VERSION=${PYTHON_VERSION:-3.13}
 BUILD_DIR=${BUILD_DIR:-${TMPDIR:-/tmp}/realsense-explorer-build}
 
-uv venv -q -p "$PYTHON_VERSION" .venv
+[[ -x .venv/bin/python ]] || uv venv -q -p "$PYTHON_VERSION" .venv
 uv pip install -q --python .venv/bin/python numpy pillow aiohttp
 
 if .venv/bin/python -c "import pyrealsense2" 2>/dev/null; then

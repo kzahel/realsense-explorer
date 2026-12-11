@@ -8,6 +8,7 @@ import json
 import logging
 import math
 import struct
+import sys
 import threading
 import time
 from collections import Counter
@@ -165,8 +166,11 @@ class Camera:
                 log.exception("camera session failed")
                 self.status = "error"
                 msg = str(e)
-                if "power state" in msg or "access" in msg:
-                    msg += " (macOS only lets root open RealSense devices: start the server with sudo)"
+                if "power state" in msg or "access" in msg or "Permission" in msg:
+                    if sys.platform == "darwin":
+                        msg += " (macOS only lets root open RealSense devices: start the server with sudo)"
+                    else:
+                        msg += " (check /dev/video* permissions, video group, or Intel udev rules)"
                 self.error = msg
                 self.dev = None
                 time.sleep(2)
