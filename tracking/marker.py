@@ -32,7 +32,9 @@ class MarkerStylusTracker(BaseTracker):
     needs_color = False
     needs_aligned_depth = False
     needs_ir = True
-    preferred_config = {"depth": "640x480@90", "color": None, "ir": True, "imu": False}
+    _IR_CONFIG = {"depth": "640x480@90", "color": None, "ir": True, "imu": False}
+    _COLOR_CONFIG = {"depth": "640x480@60", "color": "640x480@60", "ir": False, "imu": False}
+    preferred_config = dict(_IR_CONFIG)
 
     def __init__(self) -> None:
         self._params = {
@@ -84,7 +86,10 @@ class MarkerStylusTracker(BaseTracker):
             raise ValueError("saturation and value ranges must be ordered")
 
         self._params = candidate
-        self.needs_color = self.needs_aligned_depth = candidate["channel"] == "color"
+        is_color = candidate["channel"] == "color"
+        self.needs_color = self.needs_aligned_depth = is_color
+        self.needs_ir = not is_color
+        self.preferred_config = dict(self._COLOR_CONFIG if is_color else self._IR_CONFIG)
         return self.get_params()
 
     def process(self, packet: FramePacket, workspace: WorkspaceConfig) -> TrackerResult:

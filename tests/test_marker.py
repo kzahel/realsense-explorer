@@ -91,7 +91,8 @@ def test_color_hsv_uses_aligned_depth_and_rgb(split_red):
     if split_red:
         params.update(hsv_lower=[170, 180, 220], hsv_upper=[8, 255, 255])
     tracker.set_params(params)
-    assert tracker.needs_color and tracker.needs_aligned_depth
+    assert tracker.needs_color and tracker.needs_aligned_depth and not tracker.needs_ir
+    assert tracker.preferred_config["color"] is not None and not tracker.preferred_config["ir"]
     color_intr = CameraIntrinsics(640, 480, 605, 598, 310, 244)
     center = (390, 183)
     hsv = np.zeros((480, 640, 3), np.uint8)
@@ -119,7 +120,8 @@ def test_color_hsv_uses_aligned_depth_and_rgb(split_red):
     hand, = tracker.process(packet, WorkspaceConfig()).hands
     assert hand.tip.position == pytest.approx(INTR.deproject(*center, 0.77))
     tracker.set_params({"channel": "ir"})
-    assert not tracker.needs_color and not tracker.needs_aligned_depth
+    assert not tracker.needs_color and not tracker.needs_aligned_depth and tracker.needs_ir
+    assert tracker.preferred_config["color"] is None and tracker.preferred_config["ir"]
     assert tracker.process(packet, WorkspaceConfig()).hands == []
 
 
@@ -136,7 +138,8 @@ def test_marker_params_are_validated_atomically(invalid):
     with pytest.raises(ValueError):
         tracker.set_params({"channel": "color", "two_marker": True} | invalid)
     assert tracker.get_params() == defaults
-    assert not tracker.needs_color and not tracker.needs_aligned_depth
+    assert not tracker.needs_color and not tracker.needs_aligned_depth and tracker.needs_ir
+    assert tracker.preferred_config["color"] is None and tracker.preferred_config["ir"]
 
 
 def test_hsv_params_do_not_alias_mutable_lists():
