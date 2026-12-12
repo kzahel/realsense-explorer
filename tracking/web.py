@@ -8,6 +8,7 @@ from aiohttp import WSMsgType, web
 
 from .base import TrackerManager
 from .protocol import PROTOCOL_VERSION
+from .recorder import ClipRecorder, RecorderBusy
 
 
 def add_tracking_routes(app: web.Application, tracker: TrackerManager) -> None:
@@ -73,3 +74,25 @@ def add_tracking_routes(app: web.Application, tracker: TrackerManager) -> None:
     app.router.add_post("/api/tracking", update_config)
     app.router.add_get("/ws/hand", hand_socket)
     app.on_shutdown.append(close_sockets)
+
+
+def add_recording_routes(app: web.Application, recorder: ClipRecorder) -> None:
+    """``POST /api/tracking/record`` starts a bounded clip; ``GET`` reports its status."""
+
+    async def start(req: web.Request) -> web.Response:
+        try:
+            body = await req.json() if req.can_read_body else None
+        except ValueError:
+            return web.json_response({"error": "record request must be JSON"}, status=400)
+        try:
+            return web.json_response(recorder.start(body))
+        except RecorderBusy as exc:
+            return web.json_response({**recorder.status(), "error": str(exc)}, status=409)
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+
+    async def status(_: web.Request) -> web.Response:
+        return web.json_response(recorder.status())
+
+    app.router.add_get("/api/tracking/record", status)
+    app.router.add_post("/api/tracking/record", start)

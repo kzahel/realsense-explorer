@@ -7,7 +7,7 @@ from copy import deepcopy
 from dataclasses import replace
 import logging
 from math import cos, dist, isfinite, pi, sin
-from threading import RLock
+from threading import Lock, RLock
 from time import perf_counter
 from typing import Any
 
@@ -33,7 +33,11 @@ class BaseTracker(ABC):
 
     @abstractmethod
     def process(self, packet: FramePacket, workspace: WorkspaceConfig) -> TrackerResult:
-        """Run inference in camera coordinates. Stream arrays are borrowed for this call."""
+        """Run inference in camera coordinates. Stream arrays are borrowed for this call.
+
+        Calls are serialized, but ``set_params``, ``get_params`` and ``reset`` may run
+        concurrently from another thread, so read parameters once per call.
+        """
 
     def get_params(self) -> dict[str, Any]:
         return {}
@@ -184,6 +188,10 @@ class TrackerManager:
         self._latest: dict[str, Any] | None = None
         self._seq = 0
         self._revision = 0
+        # Inference runs outside _lock so polls and config updates never wait on a slow
+        # tracker; _generation discards results computed under a superseded configuration.
+        self._infer_lock = Lock()
+        self._generation = 0
 
     @property
     def mode(self) -> str:
@@ -192,6 +200,14 @@ class TrackerManager:
     @property
     def needs_aligned_depth(self) -> bool:
         return self._tracker.needs_aligned_depth
+
+    @property
+    def needs_color(self) -> bool:
+        return self._tracker.needs_color
+
+    @property
+    def needs_ir(self) -> bool:
+        return self._tracker.needs_ir
 
     def _transform_hand(
         self, hand: TrackedHand, key: HandKey, timestamp_s: float,
@@ -225,13 +241,15 @@ class TrackerManager:
 
     def publish_frame(self, packet: FramePacket) -> None:
         """Submit a capture only if tracking is still active; isolate tracker errors."""
-        with self._lock:
-            if self.mode == "off":
-                return
-            try:
-                self.process_frame(packet)
-            except Exception as exc:
-                log.exception("tracker %s failed on frame %s", self.mode, packet.frame_id)
+        if self.mode == "off":
+            return
+        try:
+            self.process_frame(packet)
+        except Exception as exc:
+            log.exception("tracker %s failed on frame %s", self.mode, packet.frame_id)
+            with self._lock:
+                if self.mode == "off":
+                    return
                 result = TrackerResult(
                     self.mode, packet.frame_id, packet.timestamp_s * 1000, 0.0, [], {"error": str(exc)},
                 )
@@ -243,10 +261,29 @@ class TrackerManager:
                 )
                 self._seq += 1
 
-    def process_frame(self, packet: FramePacket) -> dict[str, Any]:
-        with self._lock:
+    def process_frame(self, packet: FramePacket) -> dict[str, Any] | None:
+        """Run the active tracker and publish its frame.
+
+        Returns the wire message, or None if the configuration changed during inference.
+        """
+        with self._infer_lock:
+            with self._lock:
+                tracker, workspace, generation = self._tracker, replace(self._workspace), self._generation
             started = perf_counter()
-            result = self._tracker.process(packet, self._workspace)
+            try:
+                result = tracker.process(packet, workspace)
+            except Exception:
+                with self._lock:
+                    if generation != self._generation:
+                        return None  # the tracker was reconfigured or replaced mid-frame
+                raise
+            with self._lock:
+                if generation != self._generation:
+                    return None
+                return self._commit(packet, result, started)
+
+    def _commit(self, packet: FramePacket, result: TrackerResult, started: float) -> dict[str, Any]:
+        with self._lock:
             sides: Counter[str] = Counter()
             hands = []
             metric_hand, metric_position = None, None
@@ -345,5 +382,6 @@ class TrackerManager:
                 self._filters.clear()
                 self._metric_hand = None
                 self._latest = None
+                self._generation += 1
             self._revision += 1
             return self.get_state()

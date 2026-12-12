@@ -28,7 +28,7 @@
   .tile canvas.view { width:100%; height:100%; object-fit:contain; display:block; }
   .tile .ft { padding:4px 8px; color:var(--dim); font-size:11px; min-height:20px; font-variant-numeric: tabular-nums; }
   .tile .off { position:absolute; inset:0; display:flex; align-items:center; justify-content:center; color:var(--dim); }
-  .overlay { position:absolute; inset:0; pointer-events:none; }
+  .overlay { position:absolute; inset:0; width:100%; height:100%; pointer-events:none; }
   .readout { position:absolute; left:8px; top:8px; background:rgba(0,0,0,.7); padding:3px 7px; border-radius:4px; font-variant-numeric: tabular-nums; pointer-events:none; }
   .note { color:var(--dim); font-size:12px; margin:4px 0 8px; }
   #pcwrap { margin-top:10px; }
@@ -54,6 +54,7 @@
   .opt .reset { background:none; border:none; color:var(--dim); cursor:pointer; padding:0 2px; }
   select, button, input[type=number] { background:#0f1318; color:var(--text); border:1px solid var(--line); border-radius:4px; padding:3px 6px; font:inherit; }
   button { cursor:pointer; } button:hover { border-color:var(--acc); }
+  button:disabled { opacity:.45; cursor:default; border-color:var(--line); }
   .filter { border:1px solid var(--line); border-radius:5px; padding:6px 8px; margin:6px 0; }
   .filter .fh { display:flex; gap:6px; align-items:center; font-weight:600; }
   .filter.disabled .opts { opacity:.45; }
@@ -61,6 +62,26 @@
   .cfg { display:grid; grid-template-columns: 70px 1fr; gap:6px; align-items:center; }
   canvas.chart { width:100%; height:110px; display:block; }
   .err { color:var(--err); }
+  .warnc { color:var(--warn); }
+  .trow { display:flex; align-items:center; gap:8px; margin:4px 0; flex-wrap:wrap; }
+  .trow .name { min-width:52px; color:var(--dim); }
+  .trow select { flex:1; min-width:0; }
+  .tsub { border-top:1px solid #222831; margin-top:8px; padding-top:6px; }
+  .tsub > .fh { font-weight:600; display:flex; align-items:center; gap:6px; margin-bottom:2px; }
+  input.num { width:72px; }
+  input.num3 { width:52px; }
+  .wsgrid { display:grid; grid-template-columns: 22px 1fr 1fr; gap:4px 6px; align-items:center; margin:4px 0; }
+  .wsgrid input { width:100%; }
+  .wsgrid .k { color:var(--dim); text-align:center; }
+  .diag { margin:6px 0; }
+  .diag .v { color:var(--acc); }
+  .pinch { display:inline-block; width:90px; height:8px; background:#0f1318; border:1px solid var(--line); border-radius:4px; vertical-align:middle; overflow:hidden; margin-right:6px; }
+  .pinch i { display:block; height:100%; background:#3dffb0; }
+  .pinch.on i { background:#ffb020; }
+  .badge { display:inline-block; padding:0 6px; border-radius:8px; background:#ffb020; color:#111; font-size:11px; font-weight:700; }
+  .notice { font-size:12px; margin:4px 0; padding:3px 6px; border-radius:4px; background:#0f1318; }
+  .notice:empty { display:none; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size:11px; word-break:break-all; }
 </style>
 </head>
 <body>
@@ -79,6 +100,7 @@
       <div class="hd"><span class="t">3D point cloud</span>
         <span class="s">
           <label class="chk" style="display:inline-flex"><input type="checkbox" id="pcOn"> live</label>
+          <label class="chk" style="display:inline-flex" title="Draw the tracked fingertip, hand skeleton and workspace box over the cloud"><input type="checkbox" id="pcHand" checked> 3D hand overlay</label>
           density <select id="pcStep"><option value="2">high</option><option value="3" selected>medium</option><option value="5">low</option></select>
           point size <input type="range" id="pcSize" min="1" max="6" value="2" style="width:70px;vertical-align:middle">
           <button id="pcHome">reset view</button>

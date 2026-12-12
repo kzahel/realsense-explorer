@@ -82,6 +82,64 @@ The explorer serves `GET /api/tracking`, `POST /api/tracking`, and
 `sim` mode. The headless runner serves the same tracking endpoints plus
 `GET /health`, without opening a RealSense device.
 
+Modes:
+
+| Mode | Input | Recommended stream |
+| --- | --- | --- |
+| `depth_tip` | Bare fingertip from depth-only workspace segmentation; works in the dark | depth 640×480 @ 90, no colour or IR |
+| `mediapipe_hand` | MediaPipe 21-landmark hand on colour (or `ir1`), lifted to 3D with aligned depth; 26 OpenXR joints and pinch | depth + colour 640×480 @ 60 |
+| `marker` | Bright IR (or HSV-coloured) marker; two markers give the stylus direction | depth + IR 640×480 @ 90 (colour channel: @ 60) |
+| `sim` | Synthetic right hand with a repeating pinch | any |
+
+The camera thread hands each frame to a single-slot tracking worker and
+continues capturing. If inference is still busy when the next frame arrives,
+the pending frame is replaced and counted under `tracking_worker.dropped` in
+`/ws` telemetry. Only the streams the active tracker needs are copied out of
+librealsense. Polls and configuration updates do not wait for inference. A
+frame computed under a configuration that has since changed is discarded.
+
+### Explorer UI
+
+The **Hand tracking** panel in the sidebar has a mode selector and an **Apply
+recommended stream** button, which posts the mode's `preferred_config` to
+`/api/config`. Diagnostics show the tip position (in the mount frame), pinch
+strength, tracker rate, compute time, active ratio, dropouts and
+reacquisitions, RMS jitter, busy drops, and any tracker `debug.status` or
+`debug.error`. The panel also has controls for the One-Euro filter, the mount
+preset and tilt, the workspace bounds, and every parameter of the active
+tracker. The page uses `wss://` for both WebSockets when it is served over
+HTTPS.
+
+Each video tile has a tracking overlay canvas separate from the hover
+crosshair. On the tile named by `tip.source_stream`, it draws the fingertip
+target with side, optical Z distance, confidence and a `PINCH` badge; the
+stylus shaft from `debug.tail_pixel`; and the 26-joint skeleton from
+`landmarks_2d`. Pixels are mapped through the letterboxed image rectangle at
+the stream's raw resolution, so decimation does not shift them. The
+**3D hand overlay** checkbox draws the tip crosshair (orange while pinching),
+a 6 cm direction ray, the joint skeleton and the workspace box into the point
+cloud. It uses the cloud's view matrix and repaints on every `hand_frame`,
+even when the live cloud is off. Hand positions arrive in the mount frame;
+`inverseMountPoint` and `inverseMountDir` in `static/app.js` invert
+`MountConfig` exactly, returning them to the optical frame of the cloud.
+
+### Clip recording
+
+`POST /api/tracking/record` with an optional
+`{"duration_s": 3.0, "max_frames": 180}` records synchronized raw frames:
+`depth`, plus `aligned_depth` (when depth and colour both run), `ir1`, `ir2`,
+and `color` when those streams are active. The server clamps the duration to
+0.5–5 s and the frame count to 1–300, and it stops at 512 MiB of image data.
+The first frame fixes the stream set; later frames missing one of those
+streams, or with a different size, are skipped. A finished recording is
+written in the background to `/tmp/realsense-clip-YYYYMMDD-HHMMSS.npz`.
+`GET /api/tracking/record` returns
+`{"state": "idle"|"recording"|"saving"|"done"|"error", "path", "frames",
+"error", "skipped", "streams", ...}`. Starting while a clip is recording or
+saving returns 409, and invalid bodies return 400. The UI's **Record 3s clip**
+button polls this until the clip is saved. Clips replay with
+`python -m tracking.cli --clip <path>`.
+
 ```sh
 .venv/bin/python -m tracking.cli --sim --port 8771 --fps 60
 .venv/bin/python -m tracking.cli --clip /tmp/d435_fixture.npz --port 8771
@@ -111,6 +169,7 @@ NPZ clips store synchronized `depth`, `aligned_depth`, `ir1`, `ir2`, and
 `color` arrays when those streams are present. Calibration uses `depth_scale`
 (meters per depth unit), `depth_intr` and `color_intr` in
 `[width, height, fx, fy, ppx, ppy]` order, and the optional depth-to-color
-extrinsics `d2c_rot` and `d2c_trans`. `--clip` loops those frames with a
+extrinsics `d2c_rot` and `d2c_trans` (row-major, `p_color = d2c_rot @ p_depth +
+d2c_trans`). `--clip` loops those frames with a
 synthetic clock. The built-in `sim` tracker generates a hand using the clip's
 depth intrinsics for projection.

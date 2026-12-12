@@ -22,7 +22,9 @@ from PIL import Image
 
 from tracking.base import TrackerManager
 from tracking.protocol import CameraIntrinsics, FramePacket
-from tracking.web import add_tracking_routes
+from tracking.recorder import ClipRecorder
+from tracking.web import add_recording_routes, add_tracking_routes
+from tracking.worker import LatestFrameWorker
 
 log = logging.getLogger("realsense-demo")
 STATIC = Path(__file__).parent / "static"
@@ -117,7 +119,11 @@ class Camera:
     def __init__(self):
         self.lock = threading.RLock()
         self.tracker = TrackerManager()
+        # Inference runs on its own thread so a slow tracker never stalls capture.
+        self.tracking_worker = LatestFrameWorker(lambda packet: self.tracker.publish_frame(packet))
+        self.recorder = ClipRecorder()
         self._tracking_align = None
+        self._last_tracking_ts = 0.0
         self.frames = {}
         self.frame_seq = Counter()
         self.viewers = Counter()
@@ -282,6 +288,7 @@ class Camera:
                 self._process(fs)
         finally:
             self.status = "restarting"
+            self.tracking_worker.stop()
             for p in (pipe, imu_pipe):
                 if p:
                     try:
@@ -391,29 +398,57 @@ class Camera:
             if f:
                 self._stat(name, now, f, do_meta=do_meta)
                 self._publish(name, np.asanyarray(f.get_data()))
-        if self.tracker.mode != "off" and (depth or color or ir1 or ir2):
-            aligned_depth = None
-            if depth and color and self.tracker.needs_aligned_depth:
-                if self._tracking_align is None:
-                    self._tracking_align = rs.align(rs.stream.color)
-                aligned = self._tracking_align.process(fs).as_frameset().get_depth_frame()
-                if aligned:
-                    aligned_depth = np.asanyarray(aligned.get_data())
-            self.tracker.publish_frame(FramePacket(
-                timestamp_s=now,
-                frame_id=(depth or color or ir1 or ir2).get_frame_number(),
-                depth=np.asanyarray(depth.get_data()) if depth else None,
-                depth_scale=self.depth_scale,
-                depth_intr=CameraIntrinsics.from_rs(depth.profile.as_video_stream_profile().get_intrinsics())
-                if depth else None,
-                color=carr if color else None,
-                color_intr=CameraIntrinsics.from_rs(self.color_intr) if color and self.color_intr else None,
-                aligned_depth=aligned_depth,
-                ir1=np.asanyarray(ir1.get_data()) if ir1 else None,
-                ir2=np.asanyarray(ir2.get_data()) if ir2 else None,
-            ))
+        track, record = self.tracker.mode != "off", self.recorder.active
+        if (track or record) and (depth or color or ir1 or ir2):
+            packet = self._capture_packet(fs, depth, color, ir1, ir2, now, track, record)
+            if record:
+                self.recorder.add(packet, d2c=self.extrinsics)
+            if track:
+                self.tracking_worker.submit(packet)
         ms = (time.perf_counter() - t0) * 1000
         self.process_ms = ms if not self.process_ms else self.process_ms * 0.9 + ms * 0.1
+
+    def _tracking_timestamp(self, now):
+        """Strictly increasing monotonic seconds for FramePacket, across pipeline restarts."""
+        ts = max(now, self._last_tracking_ts + 1e-6)
+        self._last_tracking_ts = ts
+        return ts
+
+    def _capture_packet(self, fs, depth, color, ir1, ir2, now, track, record):
+        """Copy the streams the tracker needs (every stream while recording) out of librealsense.
+
+        The tracking worker and the clip recorder read the packet after this frameset is
+        released, so every array here must own its memory.
+        """
+        tracker = self.tracker
+        want_aligned = bool(depth and color) and (record or (track and tracker.needs_aligned_depth))
+        want_color = record or (track and (tracker.needs_color or tracker.needs_aligned_depth))
+        want_ir = record or (track and tracker.needs_ir)
+        aligned_depth = None
+        if want_aligned:
+            if self._tracking_align is None:
+                self._tracking_align = rs.align(rs.stream.color)
+            aligned = self._tracking_align.process(fs).as_frameset().get_depth_frame()
+            if aligned:
+                aligned_depth = np.asanyarray(aligned.get_data()).copy()
+
+        def own(frame):
+            return np.asanyarray(frame.get_data()).copy() if frame else None
+
+        return FramePacket(
+            timestamp_s=self._tracking_timestamp(now),
+            frame_id=(depth or color or ir1 or ir2).get_frame_number(),
+            depth=own(depth),
+            depth_scale=self.depth_scale,
+            depth_intr=CameraIntrinsics.from_rs(depth.profile.as_video_stream_profile().get_intrinsics())
+            if depth else None,
+            # self.color is already a private copy of this frame's colour image.
+            color=self.color if color and want_color else None,
+            color_intr=CameraIntrinsics.from_rs(self.color_intr) if color and self.color_intr else None,
+            aligned_depth=aligned_depth,
+            ir1=own(ir1) if want_ir else None,
+            ir2=own(ir2) if want_ir else None,
+        )
 
     def _depth_stats(self):
         d = self.depth
@@ -493,6 +528,7 @@ class Camera:
             "imu": {k: ({kk: vv for kk, vv in v.items() if kk in ("value", "fps")} if isinstance(v, dict) else v)
                     for k, v in self.imu.items()},
             "live_options": self.live_options, "process_ms": self.process_ms,
+            "tracking_worker": self.tracking_worker.stats(),
         }
 
     def point(self, nx, ny):
@@ -610,50 +646,58 @@ class SimCamera(Camera):
         dots = (rng.random((h, w)) > 0.97).astype(np.float32)
         self.restart.clear()
         n = 0
-        while not self.restart.is_set():
-            t0 = time.perf_counter()
-            now = time.monotonic()
-            n += 1
-            do_meta = now - self._last_meta > 0.1
-            if do_meta:
-                self._last_meta = now
-            ray_y = (vs - intr.ppy) / intr.fy
-            floor = np.where(ray_y > 0.05, 0.6 / np.maximum(ray_y, 1e-3), 4.0)
-            z = np.minimum(floor, 3.0)
-            cx, cy = w / 2 + 200 * math.sin(n / 40), h / 2
-            r2 = (us - cx) ** 2 + (vs - cy) ** 2
-            ball = r2 < 80 ** 2
-            z = np.where(ball, 1.2 - np.sqrt(np.maximum(0, 80 ** 2 - r2)) / 400, z)
-            z = z + rng.normal(0, 0.004, z.shape) * z
-            arr = (z / self.depth_scale).astype(np.uint16)
-            arr[rng.random((h, w)) > 0.97] = 0
-            self.depth = {"arr": arr, "intr": intr, "scale": self.depth_scale}
-            self._stat("depth", now, do_meta=do_meta, extra={"res": f"{w}x{h}", "format": "z16", "frame": n, "nominal_fps": 30})
-            self._publish("depth", jet(z / 6.0))
-            cimg = np.zeros((480, 640, 3), np.uint8)
-            cimg[..., 0] = (np.linspace(40, 200, 640)[None, :]).astype(np.uint8)
-            cimg[..., 1] = (np.linspace(60, 160, 480)[:, None]).astype(np.uint8)
-            cimg[..., 2] = 120
-            self.color = cimg
-            self._stat("color", now, do_meta=do_meta, extra={"res": "640x480", "format": "rgb8", "frame": n, "nominal_fps": 30})
-            self._publish("color", cimg)
-            ir = np.clip(40 + 200 * dots / np.maximum(z, 0.3) + rng.normal(0, 8, z.shape), 0, 255).astype(np.uint8)
-            for name in ("ir1", "ir2"):
-                self._stat(name, now, do_meta=do_meta, extra={"res": f"{w}x{h}", "format": "y8", "frame": n, "nominal_fps": 30})
-                self._publish(name, ir)
-            if self.tracker.mode != "off":
-                self.tracker.publish_frame(FramePacket(
-                    timestamp_s=now, frame_id=n, depth=arr, depth_scale=self.depth_scale,
-                    depth_intr=tracking_depth_intr, color=cimg, color_intr=tracking_color_intr,
-                    ir1=ir, ir2=ir,
-                ))
-            self.imu = {"accel": {"value": [0.1, -9.7 + 0.05 * math.sin(n / 5), 0.3], "fps": 200.0},
-                        "gyro": {"value": [0.01 * math.sin(n / 7), 0.0, 0.002], "fps": 200.0}}
-            if do_meta:
-                self._depth_stats()
-            ms = (time.perf_counter() - t0) * 1000
-            self.process_ms = ms if not self.process_ms else self.process_ms * 0.9 + ms * 0.1
-            time.sleep(max(0, 1 / 30 - (time.perf_counter() - t0)))
+        try:
+            while not self.restart.is_set():
+                t0 = time.perf_counter()
+                now = time.monotonic()
+                n += 1
+                do_meta = now - self._last_meta > 0.1
+                if do_meta:
+                    self._last_meta = now
+                ray_y = (vs - intr.ppy) / intr.fy
+                floor = np.where(ray_y > 0.05, 0.6 / np.maximum(ray_y, 1e-3), 4.0)
+                z = np.minimum(floor, 3.0)
+                cx, cy = w / 2 + 200 * math.sin(n / 40), h / 2
+                r2 = (us - cx) ** 2 + (vs - cy) ** 2
+                ball = r2 < 80 ** 2
+                z = np.where(ball, 1.2 - np.sqrt(np.maximum(0, 80 ** 2 - r2)) / 400, z)
+                z = z + rng.normal(0, 0.004, z.shape) * z
+                arr = (z / self.depth_scale).astype(np.uint16)
+                arr[rng.random((h, w)) > 0.97] = 0
+                self.depth = {"arr": arr, "intr": intr, "scale": self.depth_scale}
+                self._stat("depth", now, do_meta=do_meta, extra={"res": f"{w}x{h}", "format": "z16", "frame": n, "nominal_fps": 30})
+                self._publish("depth", jet(z / 6.0))
+                cimg = np.zeros((480, 640, 3), np.uint8)
+                cimg[..., 0] = (np.linspace(40, 200, 640)[None, :]).astype(np.uint8)
+                cimg[..., 1] = (np.linspace(60, 160, 480)[:, None]).astype(np.uint8)
+                cimg[..., 2] = 120
+                self.color = cimg
+                self._stat("color", now, do_meta=do_meta, extra={"res": "640x480", "format": "rgb8", "frame": n, "nominal_fps": 30})
+                self._publish("color", cimg)
+                ir = np.clip(40 + 200 * dots / np.maximum(z, 0.3) + rng.normal(0, 8, z.shape), 0, 255).astype(np.uint8)
+                for name in ("ir1", "ir2"):
+                    self._stat(name, now, do_meta=do_meta, extra={"res": f"{w}x{h}", "format": "y8", "frame": n, "nominal_fps": 30})
+                    self._publish(name, ir)
+                track = self.tracker.mode != "off"
+                if track or self.recorder.active:
+                    # Every array here is freshly allocated per frame, so no copies are needed.
+                    packet = FramePacket(
+                        timestamp_s=self._tracking_timestamp(now), frame_id=n, depth=arr, depth_scale=self.depth_scale,
+                        depth_intr=tracking_depth_intr, color=cimg, color_intr=tracking_color_intr,
+                        ir1=ir, ir2=ir,
+                    )
+                    self.recorder.add(packet, d2c=self.extrinsics)
+                    if track:
+                        self.tracking_worker.submit(packet)
+                self.imu = {"accel": {"value": [0.1, -9.7 + 0.05 * math.sin(n / 5), 0.3], "fps": 200.0},
+                            "gyro": {"value": [0.01 * math.sin(n / 7), 0.0, 0.002], "fps": 200.0}}
+                if do_meta:
+                    self._depth_stats()
+                ms = (time.perf_counter() - t0) * 1000
+                self.process_ms = ms if not self.process_ms else self.process_ms * 0.9 + ms * 0.1
+                time.sleep(max(0, 1 / 30 - (time.perf_counter() - t0)))
+        finally:
+            self.tracking_worker.stop()
 
     def hardware_reset(self):
         self.restart.set()
@@ -764,6 +808,7 @@ def make_app(cam):
     app.router.add_get("/api/pointcloud", get_pointcloud)
     app.router.add_get("/ws", ws_handler)
     add_tracking_routes(app, cam.tracker)
+    add_recording_routes(app, cam.recorder)
     return app
 
 
