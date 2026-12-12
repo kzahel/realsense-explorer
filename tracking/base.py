@@ -5,10 +5,13 @@ from collections import Counter
 from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import replace
+import logging
 from math import cos, dist, isfinite, pi, sin
 from threading import RLock
 from time import perf_counter
 from typing import Any
+
+log = logging.getLogger("realsense-tracking")
 
 from .filters import MountConfig, OneEuroFilter3D, TrackingMetrics, WorkspaceConfig, finite_number
 from .protocol import (
@@ -214,27 +217,39 @@ class TrackerManager:
         )
 
     def publish_frame(self, packet: FramePacket) -> None:
-        """Submit a capture only if tracking is still active."""
+        """Submit a capture only if tracking is still active; isolate tracker errors."""
         with self._lock:
-            if self.mode != "off":
+            if self.mode == "off":
+                return
+            try:
                 self.process_frame(packet)
+            except Exception as exc:
+                log.exception("tracker %s failed on frame %s", self.mode, packet.frame_id)
+                result = TrackerResult(
+                    self.mode, packet.frame_id, packet.timestamp_s * 1000, 0.0, [], {"error": str(exc)},
+                )
+                self._metrics.update(packet.timestamp_s, 0.0, False, None, same_hand=False)
+                self._metric_hand = None
+                self._latest = build_wire_message(
+                    result, workspace=self._workspace.to_dict(), mount=self._mount.to_dict(),
+                    metrics=self._metrics.to_dict(),
+                )
+                self._seq += 1
 
     def process_frame(self, packet: FramePacket) -> dict[str, Any]:
         with self._lock:
             started = perf_counter()
             result = self._tracker.process(packet, self._workspace)
             sides: Counter[str] = Counter()
-            filters: dict[FilterKey, OneEuroFilter3D] = {}
             hands = []
             metric_hand, metric_position = None, None
             for hand in result.hands:
                 key = (hand.side, sides[hand.side])
                 sides[hand.side] += 1
-                hands.append(self._transform_hand(hand, key, packet.timestamp_s, filters))
+                hands.append(self._transform_hand(hand, key, packet.timestamp_s, self._filters))
                 if metric_hand is None and all(map(isfinite, hand.tip.position)):
                     metric_hand = key
                     metric_position = self._mount.transform_point(hand.tip.position)
-            self._filters = filters
             compute_ms = (perf_counter() - started) * 1000
             result = replace(result, hands=hands, compute_ms=compute_ms)
             self._metrics.update(
