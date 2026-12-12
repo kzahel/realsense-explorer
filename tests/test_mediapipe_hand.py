@@ -161,6 +161,49 @@ def test_lift_samples_decimated_depth_and_rejects_empty_depth():
         lift_landmarks_to_3d(landmarks[:20], half, 0.001, INTR)
 
 
+def test_lift_rejects_palm_anchors_that_all_disagree_with_the_fit():
+    # Only two palm anchors have depth, 0.50 m and 1.00 m. Their median fit sits at
+    # 0.75 m, 0.25 m from both, so no sample supports it: the hand's depth is
+    # ambiguous and the lift is rejected instead of synthesizing a hand at 0.75 m.
+    truth = synthetic_hand()
+    landmarks, world = mediapipe_inputs(truth)
+    overrides = {i: 0 for i in range(21)} | {0: 500, 5: 1000}
+    depth = render_depth(truth, overrides=overrides, background_mm=0)
+    for world_z in (world, None):
+        diagnostics = {}
+        assert lift_landmarks_to_3d(landmarks, depth, 0.001, INTR, world_z, diagnostics=diagnostics) is None
+        assert diagnostics["reason"] == "anchor_disagreement"
+        assert diagnostics["anchor_landmarks"] == [0, 5]
+        assert diagnostics["anchor_depth_m"] == pytest.approx([0.5, 1.0])
+
+    # Within max_joint_offset_m of each other the same two samples are a valid fit.
+    depth = render_depth(truth, overrides=overrides | {5: 600}, background_mm=0)
+    lifted = lift_landmarks_to_3d(landmarks, depth, 0.001, INTR, world)
+    assert lifted is not None and lifted.anchor_count == 2
+
+    diagnostics = {}
+    assert lift_landmarks_to_3d(
+        landmarks, np.zeros((480, 640), np.uint16), 0.001, INTR, world, diagnostics=diagnostics,
+    ) is None
+    assert diagnostics == {"reason": "no_depth"}
+
+
+def test_tracker_drops_hand_with_disagreeing_anchors_and_reports_why():
+    truth = synthetic_hand()
+    tracker, _ = fake_tracker(fake_result(truth))
+    frame = packet(truth)
+    frame.aligned_depth = render_depth(
+        truth, overrides={i: 0 for i in range(21)} | {0: 500, 5: 1000}, background_mm=0,
+    )
+    result = tracker.process(frame, WorkspaceConfig())
+    assert result.hands == []
+    assert result.debug["status"] == "no_valid_depth"
+    assert result.debug["hands_anchor_rejected"] == 1
+    assert result.debug["lift_rejections"][0]["reason"] == "anchor_disagreement"
+    assert result.debug["palm_depth_m"] == [None]
+    json.dumps(result.debug, allow_nan=False)
+
+
 def test_lift_handles_landmarks_outside_image():
     truth = synthetic_hand()
     landmarks, world = mediapipe_inputs(truth)
@@ -184,7 +227,7 @@ def test_map_produces_26_finite_joints_and_unit_quaternions():
     truth = synthetic_hand()
     landmarks, _ = mediapipe_inputs(truth)
     pixels = landmarks[:, :2] * (INTR.width, INTR.height)
-    hand = map_mediapipe_to_openxr(truth, pixels, side="right", confidence=0.9, source_stream="color")
+    hand = map_mediapipe_to_openxr(truth, INTR, side="right", confidence=0.9, source_stream="color")
     assert list(hand.joints) == list(OPENXR_JOINT_NAMES)
     assert all(np.isfinite(xyz).all() for xyz in hand.joints.values())
     assert set(hand.joint_orientations) == set(OPENXR_JOINT_NAMES)
@@ -202,8 +245,18 @@ def test_map_produces_26_finite_joints_and_unit_quaternions():
     assert hand.tip.pixel == pytest.approx(tuple(pixels[8]))
     assert hand.tip.source_stream == "color"
     assert hand.tip.confidence == hand.confidence == 0.9
-    assert len(hand.landmarks_2d) == 21
     assert len(MEDIAPIPE_HAND_CONNECTIONS) == 21
+
+    # landmarks_2d follows the wire contract: 26 joints in OPENXR_JOINT_NAMES order.
+    assert len(hand.landmarks_2d) == len(OPENXR_JOINT_NAMES) == 26
+    assert OPENXR_JOINT_NAMES[10] == "index_tip"
+    assert hand.landmarks_2d[10] == hand.tip.pixel
+    for slot, name in enumerate(OPENXR_JOINT_NAMES):
+        assert hand.landmarks_2d[slot] == pytest.approx(INTR.project(*hand.joints[name]))
+    # Joints lifted from MediaPipe landmarks land back on MediaPipe's pixels.
+    for name, index in (("wrist", 0), ("thumb_tip", 4), ("index_tip", 8), ("little_tip", 20)):
+        assert hand.landmarks_2d[OPENXR_JOINT_NAMES.index(name)] == pytest.approx(tuple(pixels[index]))
+    assert map_mediapipe_to_openxr(truth).landmarks_2d is None
 
 
 @pytest.mark.parametrize("side,mirror", [("right", False), ("left", True)])
@@ -224,6 +277,56 @@ def test_orientations_follow_openxr_axes(side, mirror):
     for name, quat in q.items():
         y = rotate(quat, (0, 1, 0))
         assert y[2] > 0, name  # every finger joint's +Y is dorsal for this pose
+
+
+def _curl_index(points, degrees):
+    """Rigidly rotate the index finger about its MCP knuckle toward the palm side."""
+    joints = mediapipe_to_openxr_joints(points)
+    j = {name: np.asarray(xyz) for name, xyz in joints.items()}
+    dorsal = np.cross(j["little_proximal"] - j["wrist"], j["index_proximal"] - j["wrist"])
+    ventral = -dorsal / np.linalg.norm(dorsal)
+    mcp = points[5]
+    forward = points[8] - mcp
+    forward -= np.dot(forward, ventral) * ventral
+    forward /= np.linalg.norm(forward)
+    theta = np.radians(degrees)
+    out = points.copy()
+    for i in (6, 7, 8):
+        rel = points[i] - mcp
+        a, b = np.dot(rel, forward), np.dot(rel, ventral)
+        rest = rel - a * forward - b * ventral
+        out[i] = mcp + rest + (a * np.cos(theta) - b * np.sin(theta)) * forward \
+            + (a * np.sin(theta) + b * np.cos(theta)) * ventral
+    return out
+
+
+@pytest.mark.parametrize("side,mirror", [("right", False), ("left", True)])
+def test_finger_roll_is_continuous_through_a_full_curl(side, mirror):
+    # Sweep the index finger from straight to 150 degrees, through 90 degrees
+    # where its bones are parallel to the palm normal and past it. Each joint
+    # should turn by about the 15 degree step, with no 180 degree roll flip.
+    truth = synthetic_hand(mirror=mirror)
+    names = ("index_proximal", "index_intermediate", "index_distal", "index_tip")
+    sweep = []
+    for degrees in range(0, 151, 15):
+        q = compute_joint_orientations(mediapipe_to_openxr_joints(_curl_index(truth, degrees)), side)
+        assert set(names) <= set(q)
+        sweep.append({name: np.asarray(q[name]) for name in names})
+    for before, after in zip(sweep, sweep[1:]):
+        for name in names:
+            # q and -q are the same rotation; compare rotations, not representations.
+            dot = abs(float(np.dot(before[name], after[name])))
+            step_deg = np.degrees(2 * np.arccos(min(dot, 1.0)))
+            assert 10 < step_deg < 20, (name, step_deg)
+            y0, y1 = rotate(before[name], (0, 1, 0)), rotate(after[name], (0, 1, 0))
+            assert np.dot(y0, y1) > np.cos(np.radians(20)), name
+            # The joint's X stays on the palm's lateral axis while the finger flexes.
+            x0, x1 = rotate(sweep[0][name], (1, 0, 0)), rotate(after[name], (1, 0, 0))
+            assert np.dot(x0, x1) > 0.95, name
+    # Straight, the finger's back faces away from the camera like the palm's; curled
+    # 150 degrees toward the camera, it has turned with the finger to face the camera.
+    assert rotate(sweep[0]["index_proximal"], (0, 1, 0))[2] > 0.9
+    assert rotate(sweep[-1]["index_proximal"], (0, 1, 0))[2] < -0.5
 
 
 def test_orientation_stays_finite_when_bone_is_parallel_to_palm_normal():
@@ -256,17 +359,23 @@ def test_pinch_strength_transitions_from_open_to_closed():
     assert d == pytest.approx(np.linalg.norm(truth[4] - truth[8])) and pinching
 
 
-def test_handedness_mapping_is_flipped_for_unmirrored_frames():
-    assert handedness_to_side("Left") == "right"
-    assert handedness_to_side("Right") == "left"
-    assert handedness_to_side("Left", flip_handedness=False) == "left"
+def test_handedness_mapping_keeps_tasks_labels_for_unmirrored_frames():
+    # The Tasks HandLandmarker labels unmirrored hands anatomically ("Right" for
+    # MediaPipe's right_hands.jpg sample), so D435 frames keep the label.
+    assert MediaPipeHandTracker().get_params()["flip_handedness"] is False
+    assert handedness_to_side("Right") == "right"
+    assert handedness_to_side("Left") == "left"
+    # Horizontally mirrored input (a selfie webcam) opts into the flip.
+    assert handedness_to_side("Right", flip_handedness=True) == "left"
+    assert handedness_to_side("Left", flip_handedness=True) == "right"
     assert handedness_to_side("") == "unknown"
+    assert handedness_to_side("", flip_handedness=True) == "unknown"
 
 
 # -- MediaPipe result adapter and tracker -------------------------------------
 
 
-def fake_result(points, label="Left", score=0.93, intr=INTR):
+def fake_result(points, label="Right", score=0.93, intr=INTR):
     landmarks, world = mediapipe_inputs(points, intr)
     as_pts = lambda arr: [SimpleNamespace(x=x, y=y, z=z) for x, y, z in arr]  # noqa: E731
     return SimpleNamespace(
@@ -314,10 +423,12 @@ def packet(points, frame_id=0, t=0.0, *, aligned=True, ir=False):
 
 def test_extract_detections_reads_handedness_and_world_landmarks():
     truth = synthetic_hand()
-    (det,) = extract_detections(fake_result(truth, "Left", 0.8))
-    assert det.side == "right" and det.mediapipe_label == "Left" and det.score == 0.8
+    (det,) = extract_detections(fake_result(truth, "Right", 0.8))
+    assert det.side == "right" and det.mediapipe_label == "Right" and det.score == 0.8
     assert det.landmarks.shape == det.world_landmarks.shape == (21, 3)
-    assert extract_detections(fake_result(truth, "Left"), flip_handedness=False)[0].side == "left"
+    assert extract_detections(fake_result(truth, "Right"), flip_handedness=True)[0].side == "left"
+    tracker, _ = fake_tracker(fake_result(truth, "Right"), flip_handedness=True)
+    assert tracker.process(packet(truth), WorkspaceConfig()).hands[0].side == "left"
     assert extract_detections(SimpleNamespace(hand_landmarks=[], hand_world_landmarks=[], handedness=[])) == []
 
 
@@ -327,14 +438,19 @@ def test_tracker_process_emits_lifted_openxr_hand():
     result = tracker.process(packet(truth, t=0.5), WorkspaceConfig())
     assert result.mode == "mediapipe_hand"
     assert result.debug["status"] == "ok"
-    assert result.debug["landmarks_2d_layout"] == "mediapipe_21"
+    assert result.debug["landmarks_2d_layout"] == "openxr_26"
     assert result.debug["hands_detected"] == result.debug["hands_emitted"] == 1
     assert result.debug["hole_fallbacks"] == 0
+    assert result.debug["lift_rejections"] == [None] and result.debug["hands_anchor_rejected"] == 0
     (hand,) = result.hands
     assert hand.side == "right"
     assert hand.tip.source_stream == "color"
     assert np.abs(np.asarray(hand.tip.position) - truth[8]).max() < 0.002
-    assert len(hand.landmarks_2d) == 21
+    assert len(hand.landmarks_2d) == 26
+    assert hand.landmarks_2d[10] == hand.tip.pixel
+    (raw,) = result.debug["mediapipe_landmarks_2d"]
+    assert len(raw) == 21
+    assert hand.tip.pixel == pytest.approx(raw[8], abs=1e-6)
     assert fake.timestamps == [500]
 
 
@@ -344,7 +460,7 @@ def test_tracker_waits_for_aligned_depth_without_raising():
     result = tracker.process(packet(truth, aligned=False), WorkspaceConfig())
     assert result.hands == []
     assert result.debug["status"] == "waiting_for_aligned_depth"
-    assert result.debug["hands_detected"] == 1 and len(result.debug["landmarks_2d"][0]) == 21
+    assert result.debug["hands_detected"] == 1 and len(result.debug["mediapipe_landmarks_2d"][0]) == 21
     no_color = packet(truth)
     no_color.color = None
     assert tracker.process(no_color, WorkspaceConfig()).debug["status"] == "waiting_for_color"
@@ -359,6 +475,8 @@ def test_tracker_ir1_mode_uses_raw_depth_and_depth_intrinsics():
     assert result.debug["status"] == "ok"
     assert result.hands[0].tip.source_stream == "ir1"
     assert np.abs(np.asarray(result.hands[0].tip.position) - truth[8]).max() < 0.002
+    hand = result.hands[0]
+    assert len(hand.landmarks_2d) == 26 and hand.landmarks_2d[10] == hand.tip.pixel
     frame.ir1 = None
     assert tracker.process(frame, WorkspaceConfig()).debug["status"] == "waiting_for_ir1"
 
@@ -386,7 +504,53 @@ def test_tracker_through_manager_produces_wire_message():
     json.dumps(message, allow_nan=False)
     (hand,) = message["hands"]
     assert list(hand["joints"]) == list(OPENXR_JOINT_NAMES)
-    assert message["debug"]["landmarks_2d_layout"] == "mediapipe_21"
+    assert message["debug"]["landmarks_2d_layout"] == "openxr_26"
+    assert len(hand["landmarks_2d"]) == 26
+    assert hand["landmarks_2d"][10] == hand["tip"]["pixel"]
+
+
+COLOR_CONFIG = {"depth": "640x480@60", "color": "640x480@60", "ir": False, "imu": False}
+IR1_CONFIG = {"depth": "640x480@60", "color": None, "ir": True, "imu": False}
+
+
+def test_stream_metadata_follows_image_source():
+    tracker, _ = fake_tracker(fake_result(synthetic_hand()))
+    registry = TrackerRegistry()
+    registry.register(tracker)
+
+    def described():
+        d = registry.describe()["mediapipe_hand"]
+        return d["needs_color"], d["needs_aligned_depth"], d["needs_ir"], d["preferred_config"]
+
+    assert described() == (True, True, False, COLOR_CONFIG)
+    tracker.set_params({"image_source": "ir1"})
+    assert (tracker.needs_color, tracker.needs_aligned_depth, tracker.needs_ir) == (False, False, True)
+    assert described() == (False, False, True, IR1_CONFIG)
+    with pytest.raises(ValueError):
+        tracker.set_params({"image_source": "color", "num_hands": 0})  # rejected update keeps ir1
+    assert described() == (False, False, True, IR1_CONFIG)
+    tracker.set_params({"image_source": "color"})
+    assert described() == (True, True, False, COLOR_CONFIG)
+
+    # Instances never share or mutate the class-level defaults.
+    tracker.preferred_config["color"] = "mutated"
+    assert MediaPipeHandTracker.preferred_config == COLOR_CONFIG
+    assert MediaPipeHandTracker().preferred_config == COLOR_CONFIG
+
+
+def test_manager_state_advertises_streams_for_image_source():
+    tracker, _ = fake_tracker(fake_result(synthetic_hand()))
+    registry = TrackerRegistry()
+    registry.register(tracker)
+    manager = TrackerManager(registry)
+    state = manager.update_config({"mode": "mediapipe_hand", "params": {"image_source": "ir1"}})
+    mode = state["modes"]["mediapipe_hand"]
+    assert (mode["needs_color"], mode["needs_aligned_depth"], mode["needs_ir"]) == (False, False, True)
+    assert mode["preferred_config"] == IR1_CONFIG
+    state = manager.update_config({"params": {"image_source": "color"}})
+    mode = state["modes"]["mediapipe_hand"]
+    assert (mode["needs_color"], mode["needs_aligned_depth"], mode["needs_ir"]) == (True, True, False)
+    assert mode["preferred_config"] == COLOR_CONFIG
 
 
 def test_timestamps_strictly_increase_across_loops_and_duplicates():

@@ -70,6 +70,7 @@ MEDIAPIPE_HAND_CONNECTIONS = (
 METACARPAL_FRACTION = 0.35
 
 _FINGERS = (("index", INDEX), ("middle", MIDDLE), ("ring", RING), ("little", PINKY))
+_INDEX_TIP_SLOT = OPENXR_JOINT_NAMES.index("index_tip")
 
 
 # --------------------------------------------------------------------------
@@ -125,6 +126,7 @@ def lift_landmarks_to_3d(
     max_z: float = 2.0,
     max_joint_offset_m: float = 0.18,
     max_model_offset_m: float = 0.06,
+    diagnostics: dict[str, Any] | None = None,
 ) -> LiftedLandmarks | None:
     """Lift MediaPipe's normalized landmarks onto a depth map.
 
@@ -152,7 +154,13 @@ def lift_landmarks_to_3d(
     ``max_model_offset_m`` (0 disables) from the model estimate ("outlier",
     typically background seen past a thin finger).
 
-    Returns ``None`` when no landmark has valid depth.
+    Returns ``None`` when no landmark has valid depth, or when no anchor sample
+    lies within ``max_joint_offset_m`` of the fit (for example two anchors at
+    0.5 m and 1.0 m, whose median fit at 0.75 m agrees with neither): the hand's
+    depth is then ambiguous, so it is dropped rather than synthesized at a depth
+    nothing measured. When ``diagnostics`` is a dict, a rejection stores its
+    ``"reason"`` (``"no_depth"`` or ``"anchor_disagreement"``) there, with the
+    anchor samples for the latter.
     """
     lm = np.asarray(landmarks, dtype=np.float64)
     if lm.shape != (NUM_LANDMARKS, 3) or not np.isfinite(lm).all():
@@ -175,6 +183,8 @@ def lift_landmarks_to_3d(
     ])
     valid = np.isfinite(sampled)
     if not valid.any():
+        if diagnostics is not None:
+            diagnostics["reason"] = "no_depth"
         return None
 
     anchors = np.array([i for i in PALM_ANCHORS if valid[i]], dtype=int)
@@ -189,7 +199,13 @@ def lift_landmarks_to_3d(
 
     offset = float(np.median(sampled[anchors] - model_z[anchors]))
     inliers = anchors[np.abs(sampled[anchors] - (model_z[anchors] + offset)) <= max_joint_offset_m]
-    if inliers.size and inliers.size != anchors.size:
+    if inliers.size == 0:
+        if diagnostics is not None:
+            diagnostics["reason"] = "anchor_disagreement"
+            diagnostics["anchor_landmarks"] = [int(i) for i in anchors]
+            diagnostics["anchor_depth_m"] = [float(sampled[i]) for i in anchors]
+        return None
+    if inliers.size != anchors.size:
         anchors = inliers
         z_palm = float(np.median(sampled[anchors]))
         if world is None:
@@ -279,23 +295,53 @@ def _matrix_to_quaternion(m: NDArray[np.float64]) -> Quaternion:
     return (float(q[0]), float(q[1]), float(q[2]), float(q[3]))
 
 
+def _frame_from_x(z: NDArray[np.float64], lateral: NDArray[np.float64]) -> NDArray[np.float64] | None:
+    x = _normalize(lateral - np.dot(lateral, z) * z)
+    if x is None:
+        return None
+    y = np.cross(z, x)
+    return np.column_stack((np.cross(y, z), y, z))
+
+
+def _frame_from_y(z: NDArray[np.float64], dorsal: NDArray[np.float64]) -> NDArray[np.float64] | None:
+    y = _normalize(dorsal - np.dot(dorsal, z) * z)
+    if y is None:
+        return None
+    return np.column_stack((np.cross(y, z), y, z))
+
+
 def _joint_frame(
     forward: NDArray[np.float64], dorsal: NDArray[np.float64], lateral: NDArray[np.float64],
+    *, roll_from_lateral: bool,
 ) -> Quaternion | None:
-    """OpenXR joint frame: -Z along the bone toward the fingertip, +Y out of the back of the hand."""
+    """OpenXR joint frame: -Z along the bone toward the fingertip, +Y out of the back of the hand.
+
+    The roll comes from whichever palm axis stays perpendicular to the bone's
+    flexion plane, so it rotates continuously as the joint bends:
+
+    - Fingers flex in the plane of the palm's forward axis and its normal, so
+      the palm normal swings through the bone during a curl (projecting it
+      would flip the roll 180 degrees once the finger passes 90 degrees). The
+      palm's lateral axis stays perpendicular to that plane: it becomes the
+      joint's X and +Y = Z x X follows the finger's back through the curl.
+    - The thumb flexes across the palm, roughly within the palm plane, where the
+      lateral axis is the one that swings through the bone; its roll comes from
+      the palm normal (``roll_from_lateral=False``), as do palm and wrist.
+
+    The other axis is a fallback for a bone parallel to the primary one.
+    """
     z = _normalize(-forward)
     if z is None:
         return None
-    y = _normalize(dorsal - np.dot(dorsal, z) * z)
-    if y is None:
-        # Bone parallel to the palm normal (finger curled 90 degrees): build Y from the
-        # lateral axis instead, which is the joint's X direction.
-        x = _normalize(lateral - np.dot(lateral, z) * z)
-        if x is None:
-            return None
-        y = np.cross(z, x)
-    x = np.cross(y, z)
-    return _matrix_to_quaternion(np.column_stack((x, y, z)))
+    if roll_from_lateral:
+        m = _frame_from_x(z, lateral)
+        if m is None:
+            m = _frame_from_y(z, dorsal)
+    else:
+        m = _frame_from_y(z, dorsal)
+        if m is None:
+            m = _frame_from_x(z, lateral)
+    return None if m is None else _matrix_to_quaternion(m)
 
 
 def compute_joint_orientations(joints: Mapping[str, Vec3], side: str = "right") -> dict[str, Quaternion]:
@@ -303,9 +349,11 @@ def compute_joint_orientations(joints: Mapping[str, Vec3], side: str = "right") 
 
     Follows XR_EXT_hand_tracking: each joint's -Z points along its bone toward
     the fingertip (tips reuse the distal bone, palm and wrist point toward the
-    middle finger's knuckle) and +Y points out of the back of the hand, taken
-    from the palm normal. ``side`` decides which way the palm normal faces;
-    ``"unknown"`` is treated as right.
+    middle finger's knuckle) and +Y points out of the back of the hand. Finger
+    joints take their X from the palm's lateral (index-to-little) axis so the
+    roll stays continuous through a full curl; palm, wrist and thumb take +Y
+    from the palm normal (see ``_joint_frame``). ``side`` decides which way the
+    palm normal and lateral axis face; ``"unknown"`` is treated as right.
     """
     p = {name: np.asarray(xyz, dtype=np.float64) for name, xyz in joints.items()}
     wrist = p["wrist"]
@@ -337,7 +385,9 @@ def compute_joint_orientations(joints: Mapping[str, Vec3], side: str = "right") 
     out = {}
     for name in OPENXR_JOINT_NAMES:
         start, end = bones[name]
-        q = _joint_frame(p[end] - p[start], dorsal, lateral)
+        q = _joint_frame(
+            p[end] - p[start], dorsal, lateral, roll_from_lateral=not name.startswith(("palm", "wrist", "thumb")),
+        )
         if q is not None and all(np.isfinite(q)):
             out[name] = q
     return out
@@ -359,7 +409,7 @@ def pinch_from_joints(
 
 def map_mediapipe_to_openxr(
     points: ArrayLike,
-    pixels: ArrayLike | None = None,
+    intr: CameraIntrinsics | None = None,
     *,
     side: str = "unknown",
     confidence: float = 1.0,
@@ -370,8 +420,13 @@ def map_mediapipe_to_openxr(
 ) -> TrackedHand:
     """Build a ``TrackedHand`` from 21 optical-frame MediaPipe points.
 
-    ``pixels`` (21, 2) become ``landmarks_2d`` in MediaPipe's 21-landmark order
-    (draw with ``MEDIAPIPE_HAND_CONNECTIONS``) and the tip's pixel (landmark 8).
+    ``intr`` describes ``source_stream``'s image. Every one of the 26 OpenXR
+    joints is projected into it for ``landmarks_2d``, in ``OPENXR_JOINT_NAMES``
+    order like every tracker on the wire, so ``landmarks_2d[10]`` is the index
+    tip and equals ``tip.pixel``. For landmarks lifted from that image the
+    projection reproduces MediaPipe's pixel; the synthesized metacarpals land
+    on their 3D position. Without ``intr`` (or when a joint cannot be
+    projected) both are ``None``.
     """
     joints = mediapipe_to_openxr_joints(points)
     orientations = compute_joint_orientations(joints, side)
@@ -381,16 +436,15 @@ def map_mediapipe_to_openxr(
     tip = np.asarray(joints["index_tip"])
     direction = _normalize(tip - np.asarray(joints["index_distal"]))
     landmarks_2d: list[Vec2] | None = None
-    if pixels is not None:
-        px = np.asarray(pixels, dtype=np.float64)
-        if px.shape != (NUM_LANDMARKS, 2):
-            raise ValueError("pixels must be a (21, 2) array")
-        landmarks_2d = [(float(a), float(b)) for a, b in px]
+    if intr is not None:
+        projected = [intr.project(*joints[name]) for name in OPENXR_JOINT_NAMES]
+        if all(pt is not None for pt in projected):
+            landmarks_2d = [(float(u), float(v)) for u, v in projected]  # type: ignore[misc]
     return TrackedHand(
         tip=TrackedTip(
             position=joints["index_tip"],
             direction=_vec3(direction) if direction is not None else None,
-            pixel=landmarks_2d[INDEX[3]] if landmarks_2d else None,
+            pixel=landmarks_2d[_INDEX_TIP_SLOT] if landmarks_2d else None,
             source_stream=source_stream,
             confidence=float(confidence),
         ),
@@ -418,13 +472,15 @@ class HandDetection:
     mediapipe_label: str
 
 
-def handedness_to_side(label: str, flip_handedness: bool = True) -> str:
+def handedness_to_side(label: str, flip_handedness: bool = False) -> str:
     """Map MediaPipe's "Left"/"Right" to "left"/"right".
 
-    MediaPipe names handedness as if the image were a mirrored selfie view. A
-    RealSense frame is not mirrored, so the anatomical hand is the opposite of
-    MediaPipe's label; ``flip_handedness=True`` (the default) corrects that.
-    Pass False for horizontally mirrored input.
+    The MediaPipe Tasks ``hand_landmarker.task`` model labels the anatomical
+    hand in an unmirrored image (it calls the unmirrored hands of MediaPipe's
+    ``right_hands.jpg`` sample "Right"), unlike the legacy ``mp.solutions``
+    graph, which assumed a mirrored selfie view. RealSense frames are not
+    mirrored, so the label is kept as is by default. Pass
+    ``flip_handedness=True`` for horizontally mirrored input (a selfie webcam).
     """
     side = label.strip().lower()
     if side not in ("left", "right"):
@@ -434,7 +490,7 @@ def handedness_to_side(label: str, flip_handedness: bool = True) -> str:
     return side
 
 
-def extract_detections(result: Any, flip_handedness: bool = True) -> list[HandDetection]:
+def extract_detections(result: Any, flip_handedness: bool = False) -> list[HandDetection]:
     """Convert a ``HandLandmarkerResult`` into arrays."""
     hands = getattr(result, "hand_landmarks", None) or []
     worlds = getattr(result, "hand_world_landmarks", None) or []
@@ -505,6 +561,17 @@ class MediaPipeHandTracker(BaseTracker):
 
     IMAGE_SOURCES = ("color", "ir1")
     INIT_RETRY_S = 5.0
+    # Streams each image source needs; the instance attributes follow image_source.
+    STREAM_REQUIREMENTS: dict[str, dict[str, Any]] = {
+        "color": {
+            "needs_color": True, "needs_aligned_depth": True, "needs_ir": False,
+            "preferred_config": {"depth": "640x480@60", "color": "640x480@60", "ir": False, "imu": False},
+        },
+        "ir1": {
+            "needs_color": False, "needs_aligned_depth": False, "needs_ir": True,
+            "preferred_config": {"depth": "640x480@60", "color": None, "ir": True, "imu": False},
+        },
+    }
 
     def __init__(self, model_path: str | os.PathLike[str] | None = None, *, auto_download: bool = True) -> None:
         self.model_path = model_path
@@ -515,7 +582,7 @@ class MediaPipeHandTracker(BaseTracker):
             "min_detection_confidence": 0.5,
             "min_presence_confidence": 0.5,
             "min_tracking_confidence": 0.5,
-            "flip_handedness": True,
+            "flip_handedness": False,
             "depth_patch_px": 3,
             "min_depth_m": 0.1,
             "max_depth_m": 2.0,
@@ -532,6 +599,15 @@ class MediaPipeHandTracker(BaseTracker):
         self._init_failed_at = 0.0
         self._last_ts_ms: int | None = None
         self._ts_offset_ms = 0
+        self._apply_stream_requirements()
+
+    def _apply_stream_requirements(self) -> None:
+        """Advertise the streams the current image source needs (read by TrackerRegistry.describe)."""
+        spec = self.STREAM_REQUIREMENTS[self._params["image_source"]]
+        self.needs_color = spec["needs_color"]
+        self.needs_aligned_depth = spec["needs_aligned_depth"]
+        self.needs_ir = spec["needs_ir"]
+        self.preferred_config = dict(spec["preferred_config"])
 
     # -- parameters ---------------------------------------------------------
 
@@ -556,6 +632,7 @@ class MediaPipeHandTracker(BaseTracker):
             if any(candidate[key] != self._params[key] for key in _LANDMARKER_PARAMS):
                 self._close_landmarker()
             self._params = candidate
+            self._apply_stream_requirements()
             return dict(self._params)
 
     @classmethod
@@ -661,7 +738,7 @@ class MediaPipeHandTracker(BaseTracker):
         debug: dict[str, Any] = {
             "status": "ok",
             "image_source": source,
-            "landmarks_2d_layout": "mediapipe_21",
+            "landmarks_2d_layout": "openxr_26",
             "hands_detected": 0,
             "hands_emitted": 0,
             "hole_fallbacks": 0,
@@ -697,7 +774,9 @@ class MediaPipeHandTracker(BaseTracker):
         debug["inference_ms"] = (perf_counter() - infer_started) * 1000
         detections = extract_detections(mp_result, p["flip_handedness"])
         debug["hands_detected"] = len(detections)
-        debug["landmarks_2d"] = [
+        # Raw MediaPipe landmarks in its 21-point order (MEDIAPIPE_HAND_CONNECTIONS),
+        # per detection; emitted hands carry OpenXR-ordered landmarks_2d instead.
+        debug["mediapipe_landmarks_2d"] = [
             [(float(x * img_w), float(y * img_h)) for x, y in d.landmarks[:, :2]] for d in detections
         ]
         debug["handedness"] = [
@@ -718,23 +797,27 @@ class MediaPipeHandTracker(BaseTracker):
             raise ValueError("depth must be a (height, width) array")
 
         palm_depths: list[float | None] = []
+        lift_rejections: list[dict[str, Any] | None] = []
         outside = without_depth = 0
         for d in detections:
+            diagnostics: dict[str, Any] = {}
             lifted = lift_landmarks_to_3d(
                 d.landmarks, depth, packet.depth_scale, intr, d.world_landmarks,
                 depth_patch_px=p["depth_patch_px"], min_z=p["min_depth_m"], max_z=p["max_depth_m"],
                 max_joint_offset_m=p["max_joint_offset_m"], max_model_offset_m=p["max_model_offset_m"],
+                diagnostics=diagnostics,
             )
             if lifted is None:
                 without_depth += 1
                 palm_depths.append(None)
+                lift_rejections.append(diagnostics)
                 continue
             palm_depths.append(lifted.z_palm)
+            lift_rejections.append(None)
             debug["hole_fallbacks"] += lifted.hole_fallbacks
             debug["outlier_fallbacks"] += lifted.outlier_fallbacks
-            pixels = d.landmarks[:, :2] * (img_w, img_h)
             hand = map_mediapipe_to_openxr(
-                lifted.points, pixels, side=d.side, confidence=d.score, source_stream=source,
+                lifted.points, intr, side=d.side, confidence=d.score, source_stream=source,
                 pinch_closed_m=p["pinch_closed_m"], pinch_open_m=p["pinch_open_m"],
                 pinch_threshold=p["pinch_threshold"],
             )
@@ -745,6 +828,10 @@ class MediaPipeHandTracker(BaseTracker):
             result.hands.append(hand)
 
         debug["palm_depth_m"] = palm_depths
+        debug["lift_rejections"] = lift_rejections
+        debug["hands_anchor_rejected"] = sum(
+            1 for r in lift_rejections if r and r.get("reason") == "anchor_disagreement"
+        )
         debug["hands_outside_workspace"] = outside
         debug["hands_without_depth"] = without_depth
         debug["hands_emitted"] = len(result.hands)
