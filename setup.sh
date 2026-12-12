@@ -21,10 +21,10 @@ if [[ $OS == Linux ]]; then
   fi
   if command -v uv >/dev/null 2>&1; then
     [[ -x .venv/bin/python ]] || uv venv -q -p "$PYTHON_VERSION" .venv
-    uv pip install -q --python .venv/bin/python pyrealsense2 numpy pillow aiohttp
+    uv pip install -q --python .venv/bin/python pyrealsense2 numpy pillow aiohttp opencv-python-headless mediapipe
   else
     [[ -x .venv/bin/python ]] || python3 -m venv .venv
-    .venv/bin/pip install -q pyrealsense2 numpy pillow aiohttp
+    .venv/bin/pip install -q pyrealsense2 numpy pillow aiohttp opencv-python-headless mediapipe
   fi
   .venv/bin/python -c "import pyrealsense2 as rs; print('pyrealsense2', rs.__version__)"
   exit 0
@@ -39,7 +39,7 @@ PYTHON_VERSION=${PYTHON_VERSION:-3.13}
 BUILD_DIR=${BUILD_DIR:-${TMPDIR:-/tmp}/realsense-explorer-build}
 
 [[ -x .venv/bin/python ]] || uv venv -q -p "$PYTHON_VERSION" .venv
-uv pip install -q --python .venv/bin/python numpy pillow aiohttp
+uv pip install -q --python .venv/bin/python numpy pillow aiohttp opencv-python-headless mediapipe
 
 if .venv/bin/python -c "import pyrealsense2" 2>/dev/null; then
   echo "pyrealsense2 already installed"

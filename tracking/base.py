@@ -126,9 +126,16 @@ class SimHandTracker(BaseTracker):
 
 
 class TrackerRegistry:
-    def __init__(self) -> None:
+    def __init__(self, *, include_defaults: bool = True) -> None:
         self._trackers: dict[str, BaseTracker] = {}
         self.register(OffTracker())
+        if include_defaults:
+            from .depth_tip import DepthTipTracker
+            from .marker import MarkerStylusTracker
+            from .mediapipe_hand import MediaPipeHandTracker
+            self.register(DepthTipTracker())
+            self.register(MediaPipeHandTracker())
+            self.register(MarkerStylusTracker())
         self.register(SimHandTracker())
 
     def register(self, tracker: BaseTracker) -> None:
@@ -326,6 +333,7 @@ class TrackerManager:
                 before = json_value(tracker.get_params())
                 params_changed = json_value(tracker.set_params(body["params"])) != before
             if tracker is not self._tracker:
+                self._tracker.reset()
                 tracker.reset()
                 self._metrics.reset()
             if (

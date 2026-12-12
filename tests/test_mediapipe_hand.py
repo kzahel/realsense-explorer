@@ -493,7 +493,7 @@ def test_tracker_workspace_filter():
 def test_tracker_through_manager_produces_wire_message():
     truth = synthetic_hand()
     tracker, _ = fake_tracker(fake_result(truth))
-    registry = TrackerRegistry()
+    registry = TrackerRegistry(include_defaults=False)
     registry.register(tracker)
     manager = TrackerManager(registry)
     state = manager.update_config({"mode": "mediapipe_hand", "mount": {"preset": "raw_camera"}})
@@ -515,7 +515,7 @@ IR1_CONFIG = {"depth": "640x480@60", "color": None, "ir": True, "imu": False}
 
 def test_stream_metadata_follows_image_source():
     tracker, _ = fake_tracker(fake_result(synthetic_hand()))
-    registry = TrackerRegistry()
+    registry = TrackerRegistry(include_defaults=False)
     registry.register(tracker)
 
     def described():
@@ -540,7 +540,7 @@ def test_stream_metadata_follows_image_source():
 
 def test_manager_state_advertises_streams_for_image_source():
     tracker, _ = fake_tracker(fake_result(synthetic_hand()))
-    registry = TrackerRegistry()
+    registry = TrackerRegistry(include_defaults=False)
     registry.register(tracker)
     manager = TrackerManager(registry)
     state = manager.update_config({"mode": "mediapipe_hand", "params": {"image_source": "ir1"}})

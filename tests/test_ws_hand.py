@@ -34,7 +34,7 @@ def test_headless_websocket_and_live_config():
                 state = await response.json()
                 assert response.status == 200
                 assert state["mode"] == "sim"
-                assert set(state["modes"]) == {"off", "sim"}
+                assert set(state["modes"]) == {"off", "depth_tip", "mediapipe_hand", "marker", "sim"}
                 assert state["filter"]["enabled"] is True
             async with client.ws_connect("/ws/hand") as ws:
                 assert (await ws.receive_json(timeout=3))["type"] == "tracking_state"
