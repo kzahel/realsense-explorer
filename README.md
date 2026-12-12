@@ -74,3 +74,43 @@ deprojects the processed depth with its intrinsics and colours each point by
 projecting it into the colour camera through the depth-to-colour extrinsics.
 `static/app.js` renders the streams on canvases, the point cloud in WebGL and
 the controls from each option's reported range, labels and description.
+
+## Hand tracking
+
+The explorer serves `GET /api/tracking`, `POST /api/tracking`, and
+`/ws/hand`. Camera runs start in `off` mode and `app.py --sim` starts in
+`sim` mode. The headless runner serves the same tracking endpoints plus
+`GET /health`, without opening a RealSense device.
+
+```sh
+.venv/bin/python -m tracking.cli --sim --port 8771 --fps 60
+.venv/bin/python -m tracking.cli --clip /tmp/d435_fixture.npz --port 8771
+curl -X POST http://127.0.0.1:8771/api/tracking \
+  -H 'Content-Type: application/json' \
+  -d '{"mode":"sim","filter":{"enabled":true,"min_cutoff":1.5,"beta":0.5,"d_cutoff":1}}'
+```
+
+State responses include the active mode and available modes, filter settings,
+workspace, mount, tracker params, metrics, and the latest frame sequence.
+Updates accept partial `filter`, `workspace`, `mount`, and `params` objects
+alongside `mode`. WebSocket clients receive state on connect and after a
+successful configuration update. A client can send `{"ping":123}` for a `pong` or
+`{"config":{"mode":"off"}}` to update the configuration. When frames arrive,
+the socket sends the newest frame. A slow client may skip intermediate frames.
+
+A `realsim-hand-v1` `hand_frame` contains the mode, frame ID, timestamp and
+compute duration in milliseconds, workspace, mount, metrics, hands, and debug
+data. A hand has a side, tip, pinch state and strength, confidence, and
+optional OpenXR joint positions, joint orientations (XYZW), and 2D landmarks
+in OpenXR joint order. Positions are in meters in the mounted coordinate
+frame. Workspace bounds are in the input camera's optical frame. Pixels
+stay in the named source stream's image coordinates. Missing optional values
+and non-finite numbers are encoded as JSON `null`.
+
+NPZ clips store synchronized `depth`, `aligned_depth`, `ir1`, `ir2`, and
+`color` arrays when those streams are present. Calibration uses `depth_scale`
+(meters per depth unit), `depth_intr` and `color_intr` in
+`[width, height, fx, fy, ppx, ppy]` order, and the optional depth-to-color
+extrinsics `d2c_rot` and `d2c_trans`. `--clip` loops those frames with a
+synthetic clock. The built-in `sim` tracker generates a hand using the clip's
+depth intrinsics for projection.

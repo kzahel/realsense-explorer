@@ -20,6 +20,10 @@ import pyrealsense2 as rs
 from aiohttp import WSMsgType, web
 from PIL import Image
 
+from tracking.base import TrackerManager
+from tracking.protocol import CameraIntrinsics, FramePacket
+from tracking.web import add_tracking_routes
+
 log = logging.getLogger("realsense-demo")
 STATIC = Path(__file__).parent / "static"
 STREAMS = ["depth", "color", "ir1", "ir2"]
@@ -112,6 +116,8 @@ def parse_profile(text):
 class Camera:
     def __init__(self):
         self.lock = threading.RLock()
+        self.tracker = TrackerManager()
+        self._tracking_align = None
         self.frames = {}
         self.frame_seq = Counter()
         self.viewers = Counter()
@@ -243,6 +249,7 @@ class Camera:
         self.depth_scale = depth_sensor.get_depth_scale()
         dp = profile.get_stream(rs.stream.depth).as_video_stream_profile()
         self.extrinsics, self.color_intr = None, None
+        self._tracking_align = None
         try:
             cp = profile.get_stream(rs.stream.color).as_video_stream_profile()
             ex = dp.get_extrinsics_to(cp)
@@ -384,6 +391,27 @@ class Camera:
             if f:
                 self._stat(name, now, f, do_meta=do_meta)
                 self._publish(name, np.asanyarray(f.get_data()))
+        if self.tracker.mode != "off" and (depth or color or ir1 or ir2):
+            aligned_depth = None
+            if depth and color and self.tracker.needs_aligned_depth:
+                if self._tracking_align is None:
+                    self._tracking_align = rs.align(rs.stream.color)
+                aligned = self._tracking_align.process(fs).as_frameset().get_depth_frame()
+                if aligned:
+                    aligned_depth = np.asanyarray(aligned.get_data())
+            self.tracker.publish_frame(FramePacket(
+                timestamp_s=now,
+                frame_id=(depth or color or ir1 or ir2).get_frame_number(),
+                depth=np.asanyarray(depth.get_data()) if depth else None,
+                depth_scale=self.depth_scale,
+                depth_intr=CameraIntrinsics.from_rs(depth.profile.as_video_stream_profile().get_intrinsics())
+                if depth else None,
+                color=carr if color else None,
+                color_intr=CameraIntrinsics.from_rs(self.color_intr) if color and self.color_intr else None,
+                aligned_depth=aligned_depth,
+                ir1=np.asanyarray(ir1.get_data()) if ir1 else None,
+                ir2=np.asanyarray(ir2.get_data()) if ir2 else None,
+            ))
         ms = (time.perf_counter() - t0) * 1000
         self.process_ms = ms if not self.process_ms else self.process_ms * 0.9 + ms * 0.1
 
@@ -575,6 +603,8 @@ class SimCamera(Camera):
         intr = SimpleNamespace(width=w, height=h, fx=425.0, fy=425.0, ppx=w / 2, ppy=h / 2)
         self.color_intr = SimpleNamespace(width=640, height=480, fx=380.0, fy=380.0, ppx=320, ppy=240)
         self.extrinsics = (np.eye(3, dtype=np.float32), np.array([-0.015, 0, 0], np.float32))
+        tracking_depth_intr = CameraIntrinsics.from_rs(intr)
+        tracking_color_intr = CameraIntrinsics.from_rs(self.color_intr)
         vs, us = np.mgrid[0:h, 0:w].astype(np.float32)
         rng = np.random.default_rng(0)
         dots = (rng.random((h, w)) > 0.97).astype(np.float32)
@@ -611,6 +641,12 @@ class SimCamera(Camera):
             for name in ("ir1", "ir2"):
                 self._stat(name, now, do_meta=do_meta, extra={"res": f"{w}x{h}", "format": "y8", "frame": n, "nominal_fps": 30})
                 self._publish(name, ir)
+            if self.tracker.mode != "off":
+                self.tracker.publish_frame(FramePacket(
+                    timestamp_s=now, frame_id=n, depth=arr, depth_scale=self.depth_scale,
+                    depth_intr=tracking_depth_intr, color=cimg, color_intr=tracking_color_intr,
+                    ir1=ir, ir2=ir,
+                ))
             self.imu = {"accel": {"value": [0.1, -9.7 + 0.05 * math.sin(n / 5), 0.3], "fps": 200.0},
                         "gyro": {"value": [0.01 * math.sin(n / 7), 0.0, 0.002], "fps": 200.0}}
             if do_meta:
@@ -727,6 +763,7 @@ def make_app(cam):
     app.router.add_get("/api/point", get_point)
     app.router.add_get("/api/pointcloud", get_pointcloud)
     app.router.add_get("/ws", ws_handler)
+    add_tracking_routes(app, cam.tracker)
     return app
 
 
@@ -742,6 +779,8 @@ def main():
         handlers.append(logging.FileHandler(args.log))
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", handlers=handlers)
     cam = SimCamera() if args.sim else Camera()
+    if args.sim:
+        cam.tracker.update_config({"mode": "sim"})
     cam.start()
     log.info("open http://%s:%d", args.host, args.port)
     web.run_app(make_app(cam), host=args.host, port=args.port, print=None)
