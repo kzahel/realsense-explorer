@@ -472,8 +472,43 @@ function inverseMountDir(d, mount) {
   return inverseMountPoint(d, mount);
 }
 
+// /api/state `extrinsics` maps depth optical coordinates to colour optical coordinates:
+// p_color = R p_depth + t. R is orthonormal, so the exact inverse is p_depth = Rᵀ (p_color − t).
+function validExtrinsics(ex) {
+  const R = ex?.d2c_rot, t = ex?.d2c_trans;
+  return Array.isArray(R) && R.length === 3 && R.every(r => Array.isArray(r) && r.length === 3 && r.every(Number.isFinite))
+    && Array.isArray(t) && t.length === 3 && t.every(Number.isFinite);
+}
+
+function colorToDepthDir(d, ex) {
+  if (!Array.isArray(d) || d.length !== 3 || !d.every(Number.isFinite) || !validExtrinsics(ex)) return null;
+  const R = ex.d2c_rot;
+  return [0, 1, 2].map(j => R[0][j] * d[0] + R[1][j] * d[1] + R[2][j] * d[2]);
+}
+
+function colorToDepthPoint(p, ex) {
+  if (!Array.isArray(p) || p.length !== 3 || !validExtrinsics(ex)) return null;
+  const t = ex.d2c_trans;
+  return colorToDepthDir([p[0] - t[0], p[1] - t[1], p[2] - t[2]], ex);
+}
+
+// Map a reported (mounted) position back to the point cloud's depth optical frame. Positions
+// measured in the colour camera's frame also need the inverse depth-to-colour extrinsics.
+function handToCloudPoint(p, sourceStream, mount, ex) {
+  const optical = inverseMountPoint(p, mount);
+  return optical && sourceStream === 'color' && validExtrinsics(ex) ? colorToDepthPoint(optical, ex) : optical;
+}
+
+function handToCloudDir(d, sourceStream, mount, ex) {
+  const optical = inverseMountDir(d, mount);
+  return optical && sourceStream === 'color' && validExtrinsics(ex) ? colorToDepthDir(optical, ex) : optical;
+}
+
 const trk = { state: null, frame: null, lastFrameAt: 0, sig: '', modeSig: '', diagAt: 0, overlayQueued: false, recording: false };
 let handWs = null;
+// Highest tracking_state revision applied. HTTP responses and WebSocket pushes can arrive out
+// of order, so older revisions are ignored. Reset on reconnect: a restarted server counts from 0.
+let lastTrackingRev = -1;
 
 function trackingActive() {
   return !!trk.state && trk.state.mode !== 'off';
@@ -481,6 +516,7 @@ function trackingActive() {
 
 function connectHand() {
   const sock = handWs = new WebSocket(wsUrl('/ws/hand'));
+  sock.onopen = () => { if (handWs === sock) lastTrackingRev = -1; };
   sock.onmessage = m => {
     let msg;
     try { msg = JSON.parse(m.data); } catch { return; }
@@ -514,6 +550,10 @@ function checkHandStale() {
 }
 
 function onTrackingState(s) {
+  if (Number.isInteger(s.revision)) {
+    if (s.revision < lastTrackingRev) return;  // superseded by a newer state already applied
+    lastTrackingRev = s.revision;
+  }
   trk.state = s;
   if (s.mode === 'off') trk.frame = null;
   const sig = JSON.stringify([s.mode, s.modes, s.filter, s.workspace, s.mount, s.params]);
@@ -652,11 +692,15 @@ function buildOverlay3D() {
     const corner = i => [xs[i & 1], ys[(i >> 1) & 1], zs[(i >> 2) & 1]];
     for (let i = 0; i < 8; i++) for (const bit of [1, 2, 4]) if (!(i & bit)) seg(box, corner(i), corner(i | bit), BOX_RGB);
   }
+  const ex = state?.extrinsics;
   for (const hand of f?.hands || []) {
-    const tipPos = inverseMountPoint(hand.tip?.position, mount);
+    // The cloud is in depth optical coordinates; colour-camera positions need the extrinsics.
+    const source = hand.tip?.source_stream || 'depth';
+    const toCloud = p => handToCloudPoint(p, source, mount, ex);
+    const tipPos = toCloud(hand.tip?.position);
     const col = hand.pinching ? PINCH_RGB : TIP_RGB;
     if (hand.joints) {
-      const joints = OPENXR_JOINTS.map(name => inverseMountPoint(hand.joints[name], mount));
+      const joints = OPENXR_JOINTS.map(name => toCloud(hand.joints[name]));
       for (const [a, b] of HAND_BONES) seg(lines, joints[a], joints[b], FINGER_RGB[jointFinger(b)]);
       joints.forEach((p, i) => { if (p) (i === 5 || i === 10 ? big : dots).push([p, FINGER_RGB[jointFinger(i)]]); });
     }
@@ -668,7 +712,7 @@ function buildOverlay3D() {
       seg(lines, a, b, col);
     }
     big.push([tipPos, col]);
-    const dir = inverseMountDir(hand.tip.direction, mount), n = dir && Math.hypot(...dir);
+    const dir = handToCloudDir(hand.tip.direction, source, mount, ex), n = dir && Math.hypot(...dir);
     if (n > 1e-9) seg(lines, tipPos, tipPos.map((v, i) => v + 0.06 * dir[i] / n), RAY_RGB);
   }
   return { box, lines, dots, big };
@@ -781,6 +825,8 @@ function paramControl(key, value) {
   } else if (Array.isArray(value) && value.length === 3 && value.every(Number.isFinite)) {
     const inputs = value.map((v, i) => h('input', { type: 'number', class: 'num3', step: 1, value: v, 'data-tk': `${tk}.${i}` }));
     const commit = () => {
+      // An input cleared mid-edit reads as '' (Number('') === 0): wait for a real value.
+      if (inputs.some(el => el.value.trim() === '')) return;
       const vals = inputs.map(el => Math.round(Number(el.value)));
       if (vals.every(Number.isFinite)) send(vals);
     };
@@ -1048,5 +1094,8 @@ if (typeof document !== 'undefined') {
 }
 // Lets tests load the pure helpers in Node (`require('./static/app.js')`); browsers have no `module`.
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { inverseMountPoint, inverseMountDir, mountPoint, HAND_BONES, OPENXR_JOINTS, jointFinger };
+  module.exports = {
+    inverseMountPoint, inverseMountDir, mountPoint, colorToDepthPoint, colorToDepthDir,
+    handToCloudPoint, handToCloudDir, HAND_BONES, OPENXR_JOINTS, jointFinger,
+  };
 }

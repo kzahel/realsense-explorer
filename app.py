@@ -119,8 +119,13 @@ class Camera:
     def __init__(self):
         self.lock = threading.RLock()
         self.tracker = TrackerManager()
-        # Inference runs on its own thread so a slow tracker never stalls capture.
-        self.tracking_worker = LatestFrameWorker(lambda packet: self.tracker.publish_frame(packet))
+        # Inference runs on its own thread so a slow tracker never stalls capture. Results
+        # are published separately so a run stopped at the end of a camera session is
+        # fenced: a thread that outlives stop() never publishes stale frames.
+        self.tracking_worker = LatestFrameWorker(
+            lambda packet: self.tracker.infer_frame(packet),
+            lambda pending: self.tracker.commit_frame(pending),
+        )
         self.recorder = ClipRecorder()
         self._tracking_align = None
         self._last_tracking_ts = 0.0
@@ -282,6 +287,7 @@ class Camera:
         self.status, self.error = "streaming", None
         self.restart.clear()
         self.stream_stats = {}
+        self.tracking_worker.start()
         try:
             while not self.restart.is_set():
                 fs = pipe.wait_for_frames(5000)
@@ -518,7 +524,16 @@ class Camera:
                         for f in self.filters],
             "disparity_domain": self.disparity_domain,
             "colorizer": {"target": "colorizer", "options": describe_options(self.colorizer, HIDDEN_FILTER_OPTIONS)},
+            "extrinsics": self.extrinsics_state(),
         }
+
+    def extrinsics_state(self):
+        """Depth-to-colour extrinsics: p_color = d2c_rot @ p_depth + d2c_trans (metres, optical frames)."""
+        ex = self.extrinsics
+        if ex is None:
+            return None
+        R, t = ex
+        return {"d2c_rot": np.asarray(R, np.float64).tolist(), "d2c_trans": np.asarray(t, np.float64).tolist()}
 
     def telemetry(self):
         return {
@@ -645,6 +660,7 @@ class SimCamera(Camera):
         rng = np.random.default_rng(0)
         dots = (rng.random((h, w)) > 0.97).astype(np.float32)
         self.restart.clear()
+        self.tracking_worker.start()
         n = 0
         try:
             while not self.restart.is_set():

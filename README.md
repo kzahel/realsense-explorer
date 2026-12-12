@@ -129,7 +129,9 @@ even when the live cloud is off. Hand positions arrive in the mount frame;
 `{"duration_s": 3.0, "max_frames": 180}` records synchronized raw frames:
 `depth`, plus `aligned_depth` (when depth and colour both run), `ir1`, `ir2`,
 and `color` when those streams are active. The server clamps the duration to
-0.5–5 s and the frame count to 1–300, and it stops at 512 MiB of image data.
+0.5–5 s and the frame count to 1–300. Saving briefly holds two copies of the
+frames, so to keep peak memory within 512 MiB it stops before retaining a
+frame that would take captured image data past 256 MiB.
 The first frame fixes the stream set; later frames missing one of those
 streams, or with a different size, are skipped. A finished recording is
 written in the background to `/tmp/realsense-clip-YYYYMMDD-HHMMSS.npz`.

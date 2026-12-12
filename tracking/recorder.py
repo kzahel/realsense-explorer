@@ -34,7 +34,10 @@ class ClipRecorder:
     MIN_DURATION_S = 0.5
     MAX_DURATION_S = 5.0
     MAX_FRAMES = 300
+    # Peak memory budget. save_clip stacks each stream while the per-frame arrays are
+    # still alive, so peak RAM is about twice the captured bytes: cap capture at half.
     MAX_BYTES = 512 * 1024 * 1024
+    MAX_CAPTURE_BYTES = MAX_BYTES // 2
     DEFAULT_DURATION_S = 3.0
     DEFAULT_MAX_FRAMES = 180
 
@@ -116,14 +119,22 @@ class ClipRecorder:
                 self._skipped += 1
                 return
             kept = {name: images[name] for name in self._streams}
+            frame_bytes = sum(image.nbytes for image in kept.values())
+            if self._bytes + frame_bytes > self.MAX_CAPTURE_BYTES:
+                # Never retain a frame that would push the save past the memory budget.
+                if not self._frames:
+                    self._error = "a single frame exceeds the clip memory budget"
+                self._finish_locked()
+                return
             self._frames.append(FramePacket(
                 timestamp_s=packet.timestamp_s, frame_id=packet.frame_id,
                 depth=kept.pop("depth", None), depth_scale=packet.depth_scale,
                 depth_intr=packet.depth_intr, color_intr=packet.color_intr, **kept,
             ))
             self._count = len(self._frames)
-            self._bytes += sum(image.nbytes for name, image in images.items() if name in self._streams)
-            if self._count >= self._max_frames or self._bytes >= self.MAX_BYTES:
+            self._bytes += frame_bytes
+            # Frames share one shape, so stop as soon as another would not fit.
+            if self._count >= self._max_frames or self._bytes + frame_bytes > self.MAX_CAPTURE_BYTES:
                 self._finish_locked()
 
     def status(self) -> dict[str, Any]:
@@ -169,7 +180,7 @@ class ClipRecorder:
         self._ended = time.monotonic()
         frames, self._frames = self._frames, []
         if not frames:
-            self._state, self._error = "error", "no frames were captured"
+            self._state, self._error = "error", self._error or "no frames were captured"
             return
         path = self._next_path()
         self._state, self._path = "saving", str(path)

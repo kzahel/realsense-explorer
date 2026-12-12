@@ -35,8 +35,8 @@ class BaseTracker(ABC):
     def process(self, packet: FramePacket, workspace: WorkspaceConfig) -> TrackerResult:
         """Run inference in camera coordinates. Stream arrays are borrowed for this call.
 
-        Calls are serialized, but ``set_params``, ``get_params`` and ``reset`` may run
-        concurrently from another thread, so read parameters once per call.
+        ``TrackerManager`` serializes ``process``, ``set_params`` and ``reset``, but
+        ``get_params`` may run concurrently with ``process``.
         """
 
     def get_params(self) -> dict[str, Any]:
@@ -167,6 +167,19 @@ class TrackerRegistry:
         }
 
 
+class PendingFrame:
+    """A tracker result (or error) awaiting publication by ``TrackerManager.commit_frame``."""
+
+    __slots__ = ("packet", "generation", "started", "result", "error")
+
+    def __init__(
+        self, packet: FramePacket, generation: int, started: float, *,
+        result: TrackerResult | None = None, error: Exception | None = None,
+    ) -> None:
+        self.packet, self.generation, self.started = packet, generation, started
+        self.result, self.error = result, error
+
+
 HandKey = tuple[str, int]
 FilterKey = tuple[HandKey, str]
 
@@ -188,9 +201,12 @@ class TrackerManager:
         self._latest: dict[str, Any] | None = None
         self._seq = 0
         self._revision = 0
-        # Inference runs outside _lock so polls and config updates never wait on a slow
-        # tracker; _generation discards results computed under a superseded configuration.
-        self._infer_lock = Lock()
+        # Lock order: _tracker_lock, then _lock. _tracker_lock serializes every call into the
+        # tracker (process, set_params, reset), so trackers need no internal locking; _lock
+        # guards configuration, metrics and the latest frame and is never held during
+        # inference, so get_state() and poll() never wait on a slow tracker. _generation
+        # discards results (and errors) computed under a superseded configuration.
+        self._tracker_lock = Lock()
         self._generation = 0
 
     @property
@@ -239,48 +255,68 @@ class TrackerManager:
             } if orientations is not None else None,
         )
 
-    def publish_frame(self, packet: FramePacket) -> None:
-        """Submit a capture only if tracking is still active; isolate tracker errors."""
-        if self.mode == "off":
-            return
-        try:
-            self.process_frame(packet)
-        except Exception as exc:
-            log.exception("tracker %s failed on frame %s", self.mode, packet.frame_id)
-            with self._lock:
-                if self.mode == "off":
-                    return
-                result = TrackerResult(
-                    self.mode, packet.frame_id, packet.timestamp_s * 1000, 0.0, [], {"error": str(exc)},
-                )
-                self._metrics.update(packet.timestamp_s, 0.0, False, None, same_hand=False)
-                self._metric_hand = None
-                self._latest = build_wire_message(
-                    result, workspace=self._workspace.to_dict(), mount=self._mount.to_dict(),
-                    metrics=self._metrics.to_dict(),
-                )
-                self._seq += 1
+    def publish_frame(self, packet: FramePacket) -> dict[str, Any] | None:
+        """Run the active tracker on a capture and publish its result or error.
 
-    def process_frame(self, packet: FramePacket) -> dict[str, Any] | None:
-        """Run the active tracker and publish its frame.
-
-        Returns the wire message, or None if the configuration changed during inference.
+        Tracker exceptions are logged and published as an error frame. Returns the
+        published wire message, or None if tracking is off or the configuration
+        changed while the frame was being processed.
         """
-        with self._infer_lock:
+        return self.commit_frame(self.infer_frame(packet))
+
+    def infer_frame(self, packet: FramePacket) -> "PendingFrame | None":
+        """Run inference without publishing. Returns None if tracking is off.
+
+        Tracker exceptions are captured in the pending frame rather than raised.
+        """
+        with self._tracker_lock:
             with self._lock:
                 tracker, workspace, generation = self._tracker, replace(self._workspace), self._generation
+            if tracker.name == "off":
+                return None
             started = perf_counter()
             try:
-                result = tracker.process(packet, workspace)
-            except Exception:
-                with self._lock:
-                    if generation != self._generation:
-                        return None  # the tracker was reconfigured or replaced mid-frame
-                raise
+                return PendingFrame(packet, generation, started, result=tracker.process(packet, workspace))
+            except Exception as exc:
+                log.exception("tracker %s failed on frame %s", tracker.name, packet.frame_id)
+                return PendingFrame(packet, generation, started, error=exc)
+
+    def commit_frame(self, pending: "PendingFrame | None") -> dict[str, Any] | None:
+        """Publish an inferred frame unless its configuration generation is stale."""
+        if pending is None:
+            return None
+        with self._lock:
+            if pending.generation != self._generation or self.mode == "off":
+                return None  # the tracker was reconfigured or replaced after inference began
+            if pending.error is None:
+                return self._commit(pending.packet, pending.result, pending.started)
+            packet = pending.packet
+            result = TrackerResult(
+                self.mode, packet.frame_id, packet.timestamp_s * 1000, 0.0, [], {"error": str(pending.error)},
+            )
+            self._metrics.update(packet.timestamp_s, 0.0, False, None, same_hand=False)
+            self._metric_hand = None
+            self._latest = build_wire_message(
+                result, workspace=self._workspace.to_dict(), mount=self._mount.to_dict(),
+                metrics=self._metrics.to_dict(),
+            )
+            self._seq += 1
+            return deepcopy(self._latest)
+
+    def process_frame(self, packet: FramePacket) -> dict[str, Any] | None:
+        """Run the active tracker and publish its frame, raising tracker exceptions.
+
+        Returns the wire message, or None if tracking is off or the configuration
+        changed during inference.
+        """
+        pending = self.infer_frame(packet)
+        if pending is not None and pending.error is not None:
             with self._lock:
-                if generation != self._generation:
-                    return None
-                return self._commit(packet, result, started)
+                stale = pending.generation != self._generation
+            if stale:
+                return None
+            raise pending.error
+        return self.commit_frame(pending)
 
     def _commit(self, packet: FramePacket, result: TrackerResult, started: float) -> dict[str, Any]:
         with self._lock:
@@ -322,6 +358,7 @@ class TrackerManager:
                 "params": self._tracker.get_params(),
                 "metrics": self._metrics.to_dict(),
                 "seq": self._seq,
+                "revision": self._revision,
             })
 
     def poll(
@@ -342,7 +379,9 @@ class TrackerManager:
             if not isinstance(body[key], dict):
                 raise ValueError(f"{key} must be an object")
 
-        with self._lock:
+        # Wait for any in-flight inference so set_params/reset never overlap process();
+        # polls only take _lock, so they keep running meanwhile.
+        with self._tracker_lock, self._lock:
             mode = body.get("mode", self.mode)
             if not isinstance(mode, str):
                 raise ValueError("mode must be a string")
